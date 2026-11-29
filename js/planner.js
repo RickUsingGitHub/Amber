@@ -673,10 +673,16 @@
                 let v = median(samples[m * SLOTS + s]);
                 if (!Number.isFinite(v) && Number.isFinite(bySlot[s])) v = bySlot[s];
                 for (let k = 1; k <= 6 && !Number.isFinite(v); k++) {
-                    const a = median(samples[m * SLOTS + ((s + k) % SLOTS)]);
-                    const b = median(samples[m * SLOTS + ((s - k + SLOTS) % SLOTS)]);
-                    const nb = Number.isFinite(a) && Number.isFinite(b) ? (a + b) / 2 : Number.isFinite(a) ? a : b;
-                    if (Number.isFinite(nb)) v = nb * diurnalPrior(m, s);
+                    const sa = (s + k) % SLOTS;
+                    const sb = (s - k + SLOTS) % SLOTS;
+                    const a = median(samples[m * SLOTS + sa]);
+                    const b = median(samples[m * SLOTS + sb]);
+                    const ps = diurnalPrior(m, s);
+                    const ra = Number.isFinite(a) ? a * ps / diurnalPrior(m, sa) : NaN;
+                    const rb = Number.isFinite(b) ? b * ps / diurnalPrior(m, sb) : NaN;
+                    if (Number.isFinite(ra) && Number.isFinite(rb)) v = (ra + rb) / 2;
+                    else if (Number.isFinite(ra)) v = ra;
+                    else if (Number.isFinite(rb)) v = rb;
                 }
                 if (!Number.isFinite(v)) v = fallback * diurnalPrior(m, s);
                 usualTable[m * SLOTS + s] = v;
@@ -1063,6 +1069,7 @@
         }
         p.buy.set(card.imp);
         p.sell.set(card.exp);
+        p.flatTariff = card.plan.rateType === 'flat' && !(card.plan.feedInWindows || []).length && !card.demandSlot;
         if (card.day) p.day = card.day;
         if (card.dayFeedInScale != null) p.dayFeedInScale = card.dayFeedInScale;
         if (card.dayMask) p.dayMask = card.dayMask;
@@ -1122,15 +1129,23 @@
         const shadow = prices.shadow;
         const expTariff = prices.exportTariff || null;
         // Pure flat tariffs (constant buy/sell, no demand/caps/two-way export) are causally
-        // optimal under greedy solar self-consumption — no price forecast error margin needed.
-        let isFlat = !prices.free && !prices.expWin && !expTariff;
-        if (isFlat && foresight === 'realistic') {
-            const b0 = buy[0];
-            const s0 = sell[0];
-            for (let i = 0; i < year.n; i++) {
-                if (Math.abs(buy[i] - b0) > 1e-6 || Math.abs(sell[i] - s0) > 1e-6 || (prices.demandSlot && prices.demandSlot[i])) {
-                    isFlat = false;
-                    break;
+        // optimal under greedy solar self-consumption — no price forecast error margin needed
+        // (and dayFeedInScale must not falsely turn a flat plan into a time-varying one).
+        let isFlat;
+        if (prices.flatTariff != null) {
+            isFlat = !!prices.flatTariff;
+        } else {
+            isFlat = !prices.free && !prices.expWin && !expTariff;
+            if (isFlat && foresight === 'realistic') {
+                const unscaleSell = (idx) => (prices.dayFeedInScale && prices.dayMask && prices.dayMask[idx] && sell[idx] > 0
+                    ? sell[idx] / prices.dayFeedInScale : sell[idx]);
+                const b0 = buy[0];
+                const s0 = unscaleSell(0);
+                for (let i = 0; i < year.n; i++) {
+                    if (Math.abs(buy[i] - b0) > 1e-6 || Math.abs(unscaleSell(i) - s0) > 1e-6 || (prices.demandSlot && prices.demandSlot[i])) {
+                        isFlat = false;
+                        break;
+                    }
                 }
             }
         }
@@ -1146,8 +1161,8 @@
         let monthBel = Infinity;
         let monthOverBelExpected = false;
 
-        // In 'realistic' mode, lightly smooth volatile wholesale forecasts (90-min moving average
-        // blended 35% into planning prices) while keeping published fixed/TOU schedules exact.
+        // In 'realistic' mode, lightly smooth volatile wholesale forecasts (90-min bilateral
+        // moving average blended 30% with ±15 c/kWh neighbour clamp) while keeping fixed/TOU exact.
         let isWholesale = !!prices.wholesale;
         if (!isWholesale && foresight === 'realistic') {
             const seen = new Set();
@@ -1537,7 +1552,7 @@
             let disLeft = pRem / eta;
             let blendedDis = false;
             let unblendedDis = null;
-            let rawLoadKwh = 0;
+            let blendDisS = 0;
 
             // Discharge segments (u < 0): demand excess -> load -> grid export.
             const disB = (b - wear) * eta;
@@ -1561,10 +1576,10 @@
                 const w3 = Math.min(disGridLeft, expRoom / eta);
                 if (disSegs.length && disS > disSegs[disSegs.length - 1].s) {
                     // Rare sell > buy with existing load: blend into convex envelope (net-meter rule)
-                    // and keep unblended load segments to guard partial discharge below load cost.
+                    // and keep unblended load segments to guard partial discharge below continuation value.
                     blendedDis = true;
                     unblendedDis = disSegs.map((seg) => ({ s: seg.s, w: seg.w }));
-                    rawLoadKwh = im0;
+                    blendDisS = disS;
                     let totW = w3;
                     let totVal = disS * w3;
                     while (disSegs.length && totVal / totW > disSegs[disSegs.length - 1].s) {
@@ -1583,7 +1598,7 @@
             let chgLeft = pRem * eta;
             let blendedChg = false;
             let unblendedChg = null;
-            let rawSolKwh = 0;
+            let blendChgS = 0;
             const curtailForGrid = !!(prices.curtailNegative && sRaw < 0 && bRaw < 0 && !noG && ex0 > 0);
             if (curtailForGrid && chgLeft > 1e-9) {
                 chgSegs.push({ s: b / eta, w: chgLeft });
@@ -1605,10 +1620,10 @@
                     const gridSlope = b / eta;
                     if (chgSegs.length && gridSlope < chgSegs[chgSegs.length - 1].s) {
                         // Rare buy < sell while exporting: blend solar + grid into convex envelope
-                        // and keep unblended solar segments to guard partial charge above grid cost.
+                        // and keep unblended solar segments to guard partial charge above continuation value.
                         blendedChg = true;
                         unblendedChg = chgSegs.map((seg) => ({ s: seg.s, w: seg.w }));
-                        rawSolKwh = ex0;
+                        blendChgS = gridSlope;
                         let totW = chgLeft;
                         let totVal = gridSlope * chgLeft;
                         while (chgSegs.length && totVal / totW < chgSegs[chgSegs.length - 1].s) {
@@ -1627,7 +1642,7 @@
                 const capS = chgSegs[0].s;
                 for (let k = 0; k < disSegs.length; k++) if (disSegs[k].s > capS) disSegs[k].s = capS;
             }
-            return { disSegs, chgSegs, curtailForGrid, pairSol, pairDis, blendedDis, unblendedDis, rawLoadKwh, blendedChg, unblendedChg, rawSolKwh };
+            return { disSegs, chgSegs, curtailForGrid, pairSol, pairDis, blendedDis, unblendedDis, blendDisS, blendedChg, unblendedChg, blendChgS };
         }
 
         // Merge two ascending-slope segment lists and clip to [skipLeft, skipLeft + bCap].
@@ -1722,6 +1737,36 @@
             return Math.max(u, -e0);
         }
 
+        // Integral of -V'_{t+1}(x) over [lo, hi] (continuation value of energy between lo and hi).
+        function vValueRange(vSegs, lo, hi) {
+            if (hi <= lo + 1e-12) return 0;
+            let pos = 0;
+            let sumV = 0;
+            for (let k = 0; k < vSegs.length && pos < hi - 1e-12; k++) {
+                const nextPos = pos + vSegs[k].w;
+                if (nextPos > lo + 1e-12) {
+                    const a = Math.max(pos, lo);
+                    const b = Math.min(nextPos, hi);
+                    if (b > a) sumV += (b - a) * (-vSegs[k].s);
+                }
+                pos = nextPos;
+            }
+            return sumV;
+        }
+
+        // Exact piecewise payoff/cost of traversing `amt >= 0` across `segsList`, then `tailS`.
+        function segIntegral(segsList, amt, tailS) {
+            let rem = amt;
+            let total = 0;
+            for (let k = 0; k < segsList.length && rem > 1e-12; k++) {
+                const take = Math.min(rem, segsList[k].w);
+                total += take * segsList[k].s;
+                rem -= take;
+            }
+            if (rem > 1e-12) total += rem * tailS;
+            return total;
+        }
+
         function runDayDp(d, E0, vEnd, targetPeak, floorPeak, demandWeight, isRealistic, checkCaps) {
             const bCap = bCapAll;
             const lookahead = isRealistic ? 12 : 28;
@@ -1786,12 +1831,19 @@
                 const segs = savedSegs[slot];
                 const eBefore = e;
                 let u = optimalDeltaE(e, savedV[slot], segs.disSegs, segs.chgSegs, bCap);
-                // Guard rare non-convex blended segments (sell > buy with load, or buy < sell with solar):
-                // if u stops before clearing load/solar, re-evaluate against the unblended segments.
-                if (segs.blendedDis && u < -1e-12 && -u * eta <= segs.rawLoadKwh + 1e-9) {
-                    u = optimalDeltaE(eBefore, savedV[slot], segs.unblendedDis, [], bCap);
-                } else if (segs.blendedChg && u > 1e-12 && u / eta <= segs.rawSolKwh + 1e-9) {
-                    u = optimalDeltaE(eBefore, savedV[slot], [], segs.unblendedChg, bCap);
+                // Guard rare non-convex blended segments (sell > buy with load, or buy < sell with
+                // solar): compare exact realized net gain of u vs unblended-only u0 so partial
+                // blends (including ones that barely clear load/solar) never execute at a net loss.
+                if (segs.blendedDis && u < -1e-12) {
+                    const u0 = optimalDeltaE(eBefore, savedV[slot], segs.unblendedDis, [], bCap);
+                    const gainU = segIntegral(segs.unblendedDis, -u, segs.blendDisS) - vValueRange(savedV[slot], eBefore + u, eBefore);
+                    const gain0 = segIntegral(segs.unblendedDis, -u0, segs.blendDisS) - vValueRange(savedV[slot], eBefore + u0, eBefore);
+                    if (gainU < gain0 - 1e-9) u = u0;
+                } else if (segs.blendedChg && u > 1e-12) {
+                    const u0 = optimalDeltaE(eBefore, savedV[slot], [], segs.unblendedChg, bCap);
+                    const gainU = vValueRange(savedV[slot], eBefore, eBefore + u) - segIntegral(segs.unblendedChg, u, segs.blendChgS);
+                    const gain0 = vValueRange(savedV[slot], eBefore, eBefore + u0) - segIntegral(segs.unblendedChg, u0, segs.blendChgS);
+                    if (gainU < gain0 - 1e-9) u = u0;
                 }
                 e = Math.max(0, Math.min(bCap, e + u));
                 let im = flows.imp[i] - segs.pairDis;
