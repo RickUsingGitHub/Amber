@@ -103,7 +103,7 @@
      "complete": true
     },
     "2026-11": {
-     "intervals": 6336,
+     "intervals": 8352,
      "complete": false
     }
    },
@@ -213,7 +213,7 @@
      "complete": true
     },
     "2026-11": {
-     "intervals": 6336,
+     "intervals": 8352,
      "complete": false
     }
    },
@@ -323,7 +323,7 @@
      "complete": true
     },
     "2026-11": {
-     "intervals": 6336,
+     "intervals": 8352,
      "complete": false
     }
    },
@@ -433,7 +433,7 @@
      "complete": true
     },
     "2026-11": {
-     "intervals": 6336,
+     "intervals": 8352,
      "complete": false
     }
    },
@@ -543,7 +543,7 @@
      "complete": true
     },
     "2026-11": {
-     "intervals": 6336,
+     "intervals": 8352,
      "complete": false
     }
    },
@@ -551,6 +551,6 @@
    "last": "2026-11"
   }
  },
- "updated": "2026-11-22T21:06:20.837Z",
+ "updated": "2026-11-29T22:11:46.472Z",
  "source": "AEMO aggregated price and demand data (5-minute RRP, $/MWh, interval end in NEM time)"
 }
