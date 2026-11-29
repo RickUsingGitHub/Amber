@@ -835,6 +835,57 @@ assert(plans.some((p) => p.config.tou && p.config.tou.free && p.config.tou.free.
         assert(hwNoCl.hwSkippedNoCl === true && hwNoCl.kwh.hotWater === 0 && hwWithCl.hwSkippedNoCl === false && hwWithCl.kwh.hotWater > 0,
             `controlled hot water without CL circuit sets hwSkippedNoCl (${hwNoCl.hwSkippedNoCl}, ${hwNoCl.kwh.hotWater} kWh)`);
     }
+
+    // 19. Flat plan keeps full usable capacity (no phantom 8% reserve) under dayFeedInScale = 0.5.
+    {
+        const flatPlan = { name: 'FlatOnly', config: { rateType: 'flat', flat: 30, feedIn: 5, daily: 100, cl: 15 } };
+        const p1 = Amber.plannerPrepare({ year, plans: [flatPlan], state: 'NSW', amberModel: model, battery: { rte: 0.9, foresight: 'realistic' } });
+        const pHalf = Amber.plannerPrepare({ year, plans: [flatPlan], state: 'NSW', amberModel: model, dayFeedInScale: 0.5, battery: { rte: 0.9, foresight: 'realistic' } });
+        const ev1 = Amber.plannerEvaluate(p1, 'FlatOnly', 0, 10);
+        const evHalf = Amber.plannerEvaluate(pHalf, 'FlatOnly', 0, 10);
+        assert(Math.abs(evHalf.sim.discharged - ev1.sim.discharged) < 1,
+            `flat plan under dayFeedInScale=0.5 keeps full usable capacity (${evHalf.sim.discharged.toFixed(0)} vs ${ev1.sim.discharged.toFixed(0)} kWh)`);
+    }
+
+    // 20. Blended sell>buy partial-traversal guard catches SoC that barely clears load at a net loss.
+    {
+        const pbYear = { days: 1, n: 48 };
+        const pbImp = new Float64Array(48);
+        const pbExp = new Float64Array(48);
+        pbExp[10] = 1.16; // charges ~1.10 kWh internal -> barely clears 1.0 kWh load (0.043 kWh export)
+        pbImp[20] = 1.0;
+        pbImp[30] = 2.0;
+        const pbBuy = new Float64Array(48).fill(20);
+        const pbSell = new Float64Array(48).fill(5);
+        pbSell[20] = 80;
+        pbBuy[30] = 35;
+        const pbPrices = { buy: pbBuy, sell: pbSell, shadow: new Float64Array(48), noGrid: new Uint8Array(48) };
+        const pbSim = Amber.simulateBattery(pbYear, { imp: pbImp, exp: pbExp, expCap: null }, pbPrices, { kwh: 10, kw: 5, rte: 0.9, wear: 2, foresight: 'optimal' });
+        assert(pbSim.imp[20] > 0.99 && pbSim.imp[30] < 1.0,
+            `blended sell>buy partial-overlap guard avoids net-loss sliver export (imp[20]=${pbSim.imp[20].toFixed(2)}, imp[30]=${pbSim.imp[30].toFixed(2)})`);
+    }
+
+    // 21. plannerUnwindBattery normalizes borrowed neighbour by its own diurnal prior (no 3.2x double-inflation).
+    {
+        const nbImp = new Float64Array(year.n);
+        const nbExp = new Float64Array(year.n);
+        for (let d = 0; d < year.days; d++) {
+            for (let s = 0; s < 48; s++) nbImp[d * 48 + s] = 0.25 + 0.08 * (s % 2);
+            // Midday solar covers the battery (no spill -> day.full=false, so day.home = usualSum),
+            // 17:30 & 18:30 are uncovered 1.2 kWh evening peaks, and 18:00 is always battery-covered.
+            for (let s = 20; s < 26; s++) nbImp[d * 48 + s] = 0;
+            nbImp[d * 48 + 35] = 1.2;
+            nbImp[d * 48 + 36] = 0;
+            nbImp[d * 48 + 37] = 1.2;
+        }
+        const pvNb = new Float64Array(year.n);
+        for (let i = 0; i < year.n; i++) if (i % 48 >= 18 && i % 48 < 30) pvNb[i] = 2.5;
+        const nbYr = Object.assign({}, year, { imp: nbImp, exp: nbExp, demandFlag: new Uint8Array(year.n) });
+        const unwNb = Amber.plannerUnwindBattery(nbYr, { kwh: 10, kw: 5, rte: 0.9, solarKw: 6, pv: pvNb, cosZ, timeZone: 'Australia/Sydney' });
+        const juneSlot36 = unwNb.year.imp[year.dates.indexOf('2026-06-15') * 48 + 36];
+        assert(near(juneSlot36, 1.2, 0.15),
+            `unwind neighbour prior ratio avoids 3.2x double-inflation on 18:00 slot (${juneSlot36.toFixed(2)} kWh vs 1.2 neighbour)`);
+    }
 }
 
 Promise.all(pending).then(finish, (err) => { console.error(err); failed += 1; finish(); });

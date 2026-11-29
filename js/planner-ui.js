@@ -705,8 +705,23 @@
         if (r.dayCache[key]) return r.dayCache[key];
         const dp = r.dayPrep || (r.dayPrep = Amber.plannerPrepare(Object.assign({}, r.res.prep.ctx, { dayFeedInScale: 0.5 })));
         const bill = (plan, s, b) => Amber.plannerBill(dp, plan, s, b);
+        if (r.dayBaseBill == null) {
+            if (r.compareWith) {
+                r.dayBaseBill = bill(r.compare.plan, 0, 0);
+            } else {
+                const baseRows = r.rows.filter((row) => row.solarKw === 0 && row.batteryKwh === 0 && r.allow.has(row.plan))
+                    .sort((a, b) => a.bill - b.bill);
+                const candidates = r.existing && r.existing.kwh > 0 ? baseRows.slice(0, 6) : baseRows;
+                let bestBase = bill(r.compare.plan, 0, 0);
+                candidates.forEach((row) => {
+                    const b = bill(row.plan, 0, 0);
+                    if (b < bestBase) bestBase = b;
+                });
+                r.dayBaseBill = bestBase;
+            }
+        }
         const opt = Object.assign({}, x.opt, {
-            free: bill(r.compare.plan, 0, 0), planOnly: bill(x.plan, 0, 0), solarOnly: bill(x.plan, x.solarKw, 0),
+            free: r.dayBaseBill, planOnly: bill(x.plan, 0, 0), solarOnly: bill(x.plan, x.solarKw, 0),
             batteryBills: x.batteryKwh > 0 ? x.opt.batteryBills.map((bb) => ({ kwh: bb.kwh, bill: bill(x.plan, x.solarKw, bb.kwh) })) : []
         });
         opt.today = opt.free;
@@ -1215,8 +1230,10 @@
                 const worth = x.opt.solarOnly - x.bill;
                 let lifeKwh = 0;
                 for (let y = 0; y < f.batteryLife; y++) lifeKwh += delivered * Math.max(0, 1 - (f.batteryFade / 100) * y);
-                const rte = Math.round(((prep.ctx.battery && prep.ctx.battery.rte) || 0.9) * 100);
-                notes.push(`Battery: the new ${kwh(x.batteryKwh)} gives back about ${k(delivered)} kWh a year (about ${(delivered / x.batteryKwh / 365).toFixed(1)} full cycles a day)${r.existing.kwh > 0 ? ' on top of your current battery' : ''}. Each kWh it gives back saves about ${cents((worth / delivered) * 100)}: the gap between the price when it charges (or the feed-in it gives up) and the price when that power is used or sold, less what's lost on the way (${rte}% round trip). It costs ${dollars(x.fin.capex.battery)} after the rebate, about ${cents((x.fin.capex.battery / lifeKwh) * 100)} for each kWh it gives back over ${f.batteryLife} years (before interest). Saving more per kWh than it costs is a good sign.`);
+                const rteVal = (prep.ctx.battery && prep.ctx.battery.rte) || 0.9;
+                const rte = Math.round(rteVal * 100);
+                const cyclesPerDay = delivered / (x.batteryKwh * Math.sqrt(rteVal)) / 365;
+                notes.push(`Battery: the new ${kwh(x.batteryKwh)} gives back about ${k(delivered)} kWh a year (about ${cyclesPerDay.toFixed(1)} full cycles a day)${r.existing.kwh > 0 ? ' on top of your current battery' : ''}. Each kWh it gives back saves about ${cents((worth / delivered) * 100)}: the gap between the price when it charges (or the feed-in it gives up) and the price when that power is used or sold, less what's lost on the way (${rte}% round trip). It costs ${dollars(x.fin.capex.battery)} after the rebate, about ${cents((x.fin.capex.battery / lifeKwh) * 100)} for each kWh it gives back over ${f.batteryLife} years (before interest). Saving more per kWh than it costs is a good sign.`);
             }
         }
         const neg = negativeFeedIn(x.plan);
