@@ -99,8 +99,9 @@
         showFreePowerEmpty('');
         section.classList.remove('hidden');
         const params = readShiftParams();
-        if (!state.batteryDetect || state.batteryDetect.data !== monthly.channelData) {
-            state.batteryDetect = { data: monthly.channelData, result: Amber.detectBattery(monthly.channelData, app.currentStateCode()) };
+        const stateCode = app.currentStateCode();
+        if (!state.batteryDetect || state.batteryDetect.data !== monthly.channelData || state.batteryDetect.state !== stateCode) {
+            state.batteryDetect = { data: monthly.channelData, state: stateCode, result: Amber.detectBattery(monthly.channelData, stateCode) };
         }
         const detected = state.batteryDetect.result;
         const batteryKwh = params.batteryKwh != null ? params.batteryKwh : (detected.likely ? null : 0);

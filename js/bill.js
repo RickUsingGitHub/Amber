@@ -39,7 +39,7 @@
     Amber.billRatesAreExGst = function (text) {
         return /\(\s*excl(?:uding)?\s*GST/i.test(text)
             || /Totals\s*\(\s*excl/i.test(text)
-            || (/GST\s*-?\s*10%\s+\$/i.test(text) && /CHARGES TOTAL/i.test(text));
+            || (/GST\s*-?\s*10%\s+-?\$/i.test(text) && /CHARGES TOTAL/i.test(text));
     };
 
     function isoDayCount(start, end) {

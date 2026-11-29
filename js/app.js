@@ -317,7 +317,7 @@
             e.preventDefault();
             Amber.generateDailySummariesCsv(state.dailySummaries, {
                 amberRates: app.readAmberRates(),
-                otherDailyCents: parseFloat($('dailyConnectionRate').value) || 0,
+                otherDailyCents: app.createPlanObjectFromForm().daily,
                 startDate: state.lastFetchedStartDate,
                 endDate: state.lastFetchedEndDate,
                 gstInclusive: app.gstInclusive()
@@ -759,9 +759,10 @@
         $('endDate').setAttribute('max', yesterday);
         const savedStart = localStorage.getItem('startDate');
         const savedEnd = localStorage.getItem('endDate');
-        if (savedStart && savedEnd) {
+        const clampedSavedEnd = savedEnd && savedEnd > yesterday ? yesterday : savedEnd;
+        if (savedStart && clampedSavedEnd && savedStart <= yesterday && savedStart <= clampedSavedEnd) {
             $('startDate').value = savedStart;
-            $('endDate').value = savedEnd > yesterday ? yesterday : savedEnd;
+            $('endDate').value = clampedSavedEnd;
         } else {
             const range = defaultDateRange();
             $('startDate').value = range.start;

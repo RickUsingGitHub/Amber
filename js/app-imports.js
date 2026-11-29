@@ -195,12 +195,15 @@
         }
     }
 
+    let csvImporting = false;
+
     async function handleUsageCsvFile(file) {
-        if (!file) return;
+        if (!file || csvImporting) return;
         if (state.fetching) {
             setUsageImportStatus('Wait for the Compare in progress to finish, then import again.', true);
             return;
         }
+        csvImporting = true;
         setUsageImportStatus('Reading the file…', false);
         setUsageImportProgress(0);
         try {
@@ -238,7 +241,7 @@
             updateCacheSummary();
 
             // Compare the whole months now available.
-            const span = Amber.wholeMonthSpan(written.concat(parsed.days.filter((d) => cached.byDate[d] && !written.includes(d) && d < recentCutoff)).sort());
+            const span = Amber.wholeMonthSpan(written.concat(parsed.days.filter((d) => cached.byDate[d] && cached.byDate[d].length && !written.includes(d) && d < recentCutoff)).sort());
             state.cachedChannelData = null;
             state.lastFetchTimestamp = null;
             state.monthly = null;
@@ -257,6 +260,7 @@
             setUsageImportProgress(null);
             setUsageImportStatus(err && err.message ? err.message : 'Could not import that file.', true);
         } finally {
+            csvImporting = false;
             const input = $('usageCsvFile');
             if (input) input.value = '';
         }

@@ -620,7 +620,10 @@
             saveAllSettings();
         });
         document.querySelectorAll('[data-add-tou-window]').forEach((btn) => {
-            btn.addEventListener('click', () => addTouWindow(btn.getAttribute('data-add-tou-window')));
+            btn.addEventListener('click', () => {
+                addTouWindow(btn.getAttribute('data-add-tou-window'));
+                saveAllSettings();
+            });
         });
         // Every other box in the plan form, and on the Start tab's account card, saves as it is typed in.
         document.querySelectorAll('#planChooser input, #planChooser select, #setupSection input').forEach((el) => {

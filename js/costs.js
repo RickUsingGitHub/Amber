@@ -618,6 +618,13 @@
     function demandCentsFor(ratesOrCents, monthKey) {
         if (ratesOrCents && typeof ratesOrCents === 'object') {
             const r = Amber.amberRatesOn(ratesOrCents, monthKey ? `${monthKey}-01` : null);
+            // Fixed monthly demand fee (e.g. BLND1AR, Energex 3900): divide by the month's exact calendar days (incl. leap Feb).
+            if (r === ratesOrCents && r.demandMonthly > 0 && monthKey && monthKey.length >= 7) {
+                const y = parseInt(monthKey.substring(0, 4), 10);
+                const mo = parseInt(monthKey.substring(5, 7), 10);
+                const days = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+                if (days > 0) return r.demandMonthly / days;
+            }
             // Seasonal demand rates (e.g. Endeavour summer/winter) for the current year's charges.
             const byMonth = r === ratesOrCents && r.demandByMonth;
             const m = monthKey ? parseInt(monthKey.substring(5, 7), 10) : null;

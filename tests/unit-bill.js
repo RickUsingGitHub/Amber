@@ -116,6 +116,8 @@ CHARGES TOTAL $331.22
         `multi-month bill check takes max demandKw (6) and summed demandCost ($131.18): got ${crossParsed.check.demandKw} kW / $${crossParsed.check.demandCost}`);
 
     assert(Amber.inferBillDays('No explicit day count', '20260701-20260731.pdf') === 31, 'inferBillDays falls back to filename period');
+    assert(Amber.billRatesAreExGst('Billing Period: 31 days\nGST - 10% -$3.42\nCHARGES TOTAL -$12.50') === true,
+        'summary-only bill with negative GST is detected as ex-GST');
 }
 
 if (failed) {

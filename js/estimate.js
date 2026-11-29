@@ -301,7 +301,8 @@
             rates.demandByMonth = {};
             Object.keys(tariff.demand.byMonth).forEach((m) => { rates.demandByMonth[m] = Math.round(tariff.demand.byMonth[m] * 1.1 * 1000) / 1000; });
         } else if (tariff.demand && tariff.demand.monthly) {
-            // Monthly demand fee billed evenly over each month's calendar days so costs.js matches the monthly total.
+            // Monthly demand fee (inc GST) divided by each month's exact calendar days (incl. leap Feb) in costs.js.
+            rates.demandMonthly = Math.round(tariff.demand.monthly * 1.1 * 1000) / 1000;
             const monthDays = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
             rates.demandByMonth = {};
             monthDays.forEach((d, idx) => {

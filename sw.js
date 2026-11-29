@@ -8,6 +8,7 @@
         'index.html',
         'manifest.json',
         'favicon.ico',
+        'icons/icon-192.png',
         'icons/apple-touch-icon.png',
         `css/app.css?v=${VERSION}`,
         'chart.umd.min.js',
