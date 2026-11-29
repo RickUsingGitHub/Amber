@@ -369,7 +369,9 @@
         const dailyGeneralCost = dayData.reduce((total, item) => total + ((parseFloat(item.perKwh) || 0) / 100) * Amber.absKwh(item.kwh), 0);
         const dailyGeneralAvgPrice = (dailyGeneralKwh > 0 ? (dailyGeneralCost / dailyGeneralKwh) * 100 : 0).toFixed(2);
         const dailyFeedInKwh = dayDataFeedIn.reduce((total, item) => total + Amber.absKwh(item.kwh), 0);
-        const dailyFeedInCost = dayDataFeedIn.reduce((total, item) => total + ((parseFloat(item.perKwh) || 0) / 100) * Amber.absKwh(item.kwh), 0);
+        const dailyFeedInCost = dayDataFeedIn.reduce((total, item) => total + (feedInChannel && typeof Amber.settledFeedInItemCost === 'function'
+            ? Amber.settledFeedInItemCost(feedInChannel, item)
+            : ((parseFloat(item.perKwh) || 0) / 100) * Amber.absKwh(item.kwh)), 0);
         const dailyFeedInAvgPrice = (dailyFeedInKwh > 0 ? ((-dailyFeedInCost) / dailyFeedInKwh) * 100 : 0).toFixed(2);
         const dailyControlledLoadKwh = dayDataControlled.reduce((total, item) => total + Amber.absKwh(item.kwh), 0);
         const dailyControlledLoadCost = dayDataControlled.reduce((total, item) => total + ((parseFloat(item.perKwh) || 0) / 100) * Amber.absKwh(item.kwh), 0);

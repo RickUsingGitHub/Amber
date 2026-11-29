@@ -29,9 +29,12 @@
         el.textContent = message;
     }
 
+    let pdfJsPromise = null;
+
     function loadPdfJs() {
         if (root.pdfjsLib) return Promise.resolve();
-        return new Promise((resolve, reject) => {
+        if (pdfJsPromise) return pdfJsPromise;
+        pdfJsPromise = new Promise((resolve, reject) => {
             const script = document.createElement('script');
             script.src = 'pdf.min.js';
             script.onload = () => {
@@ -40,9 +43,14 @@
                 }
                 resolve();
             };
-            script.onerror = () => reject(new Error('Could not load the PDF reader.'));
+            script.onerror = () => {
+                pdfJsPromise = null;
+                script.remove();
+                reject(new Error('Could not load the PDF reader.'));
+            };
             document.head.appendChild(script);
         });
+        return pdfJsPromise;
     }
 
     function applyAmberBillRates(parsed) {

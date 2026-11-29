@@ -437,7 +437,7 @@
 
         const amberFixed = Amber.amberFixedForPeriod(rates, startDateStr, endDateStr);
         const amberConnectionCost = Amber.adjustForGst(amberFixed.connection, app.gstInclusive(), false);
-        const otherDailyConnection = Amber.adjustForGst(((parseFloat($('dailyConnectionRate').value) || 0) * numDays) / 100, app.gstInclusive(), false);
+        const otherDailyConnection = Amber.adjustForGst((comparePlan.daily * numDays) / 100, app.gstInclusive(), false);
         const amberSubscriptionCost = Amber.adjustForGst(amberFixed.subscription, app.gstInclusive(), false);
         adjustedAmberTotal += amberConnectionCost + amberSubscriptionCost;
         adjustedOtherTotal += otherDailyConnection;
@@ -572,7 +572,7 @@
             endDate: endDateStr,
             siteId: state.currentSiteId,
             planName,
-            otherDailyCents: parseFloat($('dailyConnectionRate').value) || 0,
+            otherDailyCents: comparePlan.daily,
             amberRates: rates,
             gstInclusive: app.gstInclusive(),
             onDaySelect: selectCalendarDay
@@ -694,17 +694,23 @@
         const section = $('moreStatsSection');
         if (!s.dayCount) { section.classList.add('hidden'); return; }
         section.classList.remove('hidden');
+        const gst = app.gstInclusive();
+        const adj = (v) => Amber.adjustForGst(v || 0, gst, false);
+        const avgImportCents = s.avgImportCents != null ? adj(s.avgImportCents) : null;
+        const importCost = adj(s.importCost);
+        const spikeImportCost = adj(s.spikeImportCost);
+        const negImportCredit = adj(s.negImportCredit);
         const pct = (a, b) => (b > 0 ? `${((a / b) * 100).toFixed(0)}%` : '–');
         const rows = [
-            ['Average price you paid', s.avgImportCents != null ? `${s.avgImportCents.toFixed(1)} c/kWh` : '–', `${fmt(s.importKwh, 0)} kWh bought for ${money(s.importCost)}`,
+            ['Average price you paid', avgImportCents != null ? `${avgImportCents.toFixed(1)} c/kWh` : '–', `${fmt(s.importKwh, 0)} kWh bought for ${money(importCost)}`,
                 'Your power cost (not counting daily charges) divided by the kWh you bought. Handy to compare with another plan\'s price per kWh.'],
             ['Average paid for your solar', s.avgExportCents != null ? `${s.avgExportCents.toFixed(1)} c/kWh` : '–', `${fmt(s.exportKwh, 0)} kWh sent out, ${money(s.exportEarn)} earned`,
                 'What Amber paid on average for each kWh of solar (or battery power) you sent to the grid.'],
-            ['Bought during price spikes (50c+)', `${fmt(s.spikeImportKwh)} kWh`, `${money(s.spikeImportCost)}, ${pct(s.spikeImportCost, s.importCost)} of your power cost`,
+            ['Bought during price spikes (50c+)', `${fmt(s.spikeImportKwh)} kWh`, `${money(spikeImportCost)}, ${pct(spikeImportCost, importCost)} of your power cost`,
                 'Amber\'s price jumps when the market is short of power, sometimes to several dollars per kWh. This is how much you bought while it was 50 c/kWh or more. A battery or shifting use helps avoid these moments.'],
             ['Sold during price spikes (50c+)', `${fmt(s.spikeExportKwh)} kWh`, `${money(s.spikeExportEarn)}, ${pct(s.spikeExportEarn, s.exportEarn)} of your solar credit`,
                 'Power you sent out while Amber\'s price was 50 c/kWh or more: the best-paid moments, usually on hot evenings.'],
-            ['Bought at negative prices', `${fmt(s.negImportKwh)} kWh`, `${money(s.negImportCredit)} paid to you`,
+            ['Bought at negative prices', `${fmt(s.negImportKwh)} kWh`, `${money(negImportCredit)} paid to you`,
                 'On very sunny days there can be so much power that the price drops below zero, so you\'re paid to use it.'],
             ['Sold at negative prices', `${fmt(s.negExportKwh)} kWh`, `${money(s.negExportCost)} cost`,
                 'When the price is below zero, sending solar to the grid costs you a little. Storing it in a battery or turning exports down avoids that.'],

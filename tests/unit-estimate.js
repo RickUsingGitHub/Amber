@@ -240,9 +240,10 @@ assert(!corrected.channels.E1.estimated['2026-01-15'], 'a later actual reading f
     const blnd = Amber.estimatedAmberRates('essential', 'BLND1AR', '', false);
     // $5.1925/kW/month ex-GST = 519.25 c/kW/month -> 571.175 c/kW/month inc-GST for EVERY month (28/30/31 days)
     const febMonthly = Amber.demandCentsFor(blnd, '2026-02') * 28;
+    const leapFebMonthly = Amber.demandCentsFor(blnd, '2028-02') * 29;
     const julMonthly = Amber.demandCentsFor(blnd, '2026-07') * 31;
-    assert(near(febMonthly, 519.25 * 1.1, 0.02) && near(julMonthly, 519.25 * 1.1, 0.02),
-        `BLND1AR exact monthly demand across 28/31-day months (Feb=${febMonthly.toFixed(2)}c, Jul=${julMonthly.toFixed(2)}c)`);
+    assert(near(febMonthly, 519.25 * 1.1, 0.02) && near(leapFebMonthly, 519.25 * 1.1, 0.02) && near(julMonthly, 519.25 * 1.1, 0.02),
+        `BLND1AR exact monthly demand across 28/29/31-day months (Feb=${febMonthly.toFixed(2)}c, LeapFeb=${leapFebMonthly.toFixed(2)}c, Jul=${julMonthly.toFixed(2)}c)`);
 
     // Pre-solar day (2026-01-14 has only E1; 2026-01-15 has E1 + B1) must be preserved, not dropped.
     const preSolarFile = [

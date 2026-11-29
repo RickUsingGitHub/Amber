@@ -227,3 +227,35 @@ test('What-If EV km updates Month-by-Month immediately', async ({ page }) => {
     const afterText = await page.locator('#monthlyTable').innerText();
     expect(afterText).not.toBe(beforeText);
 });
+
+test('More Stats honours GST toggle, negative daily supply is clamped, and future saved startDate falls back', async ({ page }) => {
+    await setupAmber(page, {
+        localStorage: {
+            startDate: '2099-01-01',
+            endDate: '2099-01-10'
+        }
+    });
+    await page.goto('/');
+    // Future saved startDate must fall back to a valid date <= yesterday.
+    const startVal = await page.locator('#startDate').inputValue();
+    expect(startVal < '2099-01-01').toBe(true);
+
+    // Negative daily supply rate must clamp to $0.00 in the Answer table (matching All Plans).
+    await page.click('#ratesDetailsToggle');
+    await page.fill('#dailyConnectionRate', '-50');
+    await page.fill('#startDate', '2025-01-10');
+    await page.fill('#endDate', '2025-01-10');
+    await page.click('#fetchData');
+    await page.waitForSelector('#resultsSection:not(.hidden)');
+    await expect(page.locator('#results-table-container')).not.toContainText('−$0.50');
+
+    // More Stats import price updates when GST toggle is switched off.
+    await page.click('#tab-check');
+    const incStats = await page.locator('#moreStatsTable').innerText();
+    expect(incStats).toContain('22.0 c/kWh');
+    await page.click('#tab-compare');
+    await page.click('#gstToggle', { force: true });
+    await page.click('#tab-check');
+    const exStats = await page.locator('#moreStatsTable').innerText();
+    expect(exStats).toContain('20.0 c/kWh');
+});
