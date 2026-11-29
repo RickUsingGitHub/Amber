@@ -739,6 +739,102 @@ assert(plans.some((p) => p.config.tou && p.config.tou.free && p.config.tou.free.
         assert(Math.abs(sumE / sumH - 1) < 0.01 && eFirst / (eFirst + eSecond) > wFirst / (wFirst + wSecond) + 0.02,
             `AOI half-hour split preserves energy (${sumE.toFixed(0)} vs ${sumH.toFixed(0)} kWh) and separates E (${(100 * eFirst / (eFirst + eSecond)).toFixed(1)}% first half) vs W (${(100 * wFirst / (wFirst + wSecond)).toFixed(1)}%)`);
     }
+
+    // 14. terminalValue(d) respects wear: narrow unprofitable TOU spread never grid-charges.
+    {
+        const narrowDays = 5;
+        const nYear = { days: narrowDays, n: narrowDays * 48 };
+        const nImp = new Float64Array(nYear.n).fill(0.5);
+        const nExp = new Float64Array(nYear.n);
+        const nBuy = new Float64Array(nYear.n).fill(25);
+        for (let d = 0; d < narrowDays; d++) {
+            for (let s = 30; s < 42; s++) nBuy[d * 48 + s] = 29; // 29 - 2 wear - 25/0.9 = -0.78 c/kWh loss
+        }
+        const nPrices = { buy: nBuy, sell: new Float64Array(nYear.n).fill(5), shadow: new Float64Array(nYear.n), noGrid: new Uint8Array(nYear.n) };
+        const nSim = Amber.simulateBattery(nYear, { imp: nImp, exp: nExp, expCap: null }, nPrices, { kwh: 10, kw: 5, rte: 0.9, wear: 2, foresight: 'optimal' });
+        assert(nSim.gridCharged === 0 && nSim.discharged === 0,
+            `terminalValue respects wear: narrow 25c/29c spread never grid-charges (${nSim.gridCharged.toFixed(2)} kWh)`);
+    }
+
+    // 15. Blended-segment guard (sell > buy with load): insufficient SoC does not discharge at a loss.
+    {
+        const bYear = { days: 1, n: 48 };
+        const bImp = new Float64Array(48);
+        const bExp = new Float64Array(48);
+        bExp[10] = 1.0; // charges ~0.95 kWh internal (cannot clear 2.0 kWh load at slot 20!)
+        bImp[20] = 2.0; // low buy (20c), high sell (80c) -> blended slope ~45c
+        bImp[30] = 2.0; // higher buy (35c), low sell (5c) -> should save battery energy for here!
+        const bBuy = new Float64Array(48).fill(20);
+        const bSell = new Float64Array(48).fill(5);
+        bSell[20] = 80;
+        bBuy[30] = 35;
+        const bPrices = { buy: bBuy, sell: bSell, shadow: new Float64Array(48), noGrid: new Uint8Array(48) };
+        const bSim = Amber.simulateBattery(bYear, { imp: bImp, exp: bExp, expCap: null }, bPrices, { kwh: 10, kw: 5, rte: 0.9, wear: 2, foresight: 'optimal' });
+        assert(bSim.imp[20] > 1.99 && bSim.imp[30] < 1.15,
+            `blended sell>buy guard skips partial discharge at 20c (imp[20]=${bSim.imp[20].toFixed(2)}) and saves energy for 35c (imp[30]=${bSim.imp[30].toFixed(2)})`);
+    }
+
+    // 16. EA029 guaranteed over-BEL month curtails +0.5c midday solar from day 1 in both DP and TOU modes.
+    {
+        const mDays = 30;
+        const mYear = { days: mDays, n: mDays * 48 };
+        const mImp = new Float64Array(mYear.n).fill(0.2);
+        const mExp = new Float64Array(mYear.n);
+        const mMid = new Uint8Array(mYear.n);
+        const mBuy = new Float64Array(mYear.n).fill(30);
+        const mSell = new Float64Array(mYear.n).fill(5);
+        for (let d = 0; d < mDays; d++) {
+            for (let s = 20; s < 30; s++) {
+                mMid[d * 48 + s] = 1;
+                mExp[d * 48 + s] = 2.5; // 25 kWh/day midday at 5c >> BEL (204.9 kWh) even after 10 kWh battery
+            }
+        }
+        // Day 0 slot 20 has +0.5c wholesale (< 1.355c EA029 charge): should be curtailed on day 0!
+        mSell[20] = 0.5;
+        const mPrices = {
+            buy: mBuy, sell: mSell, shadow: new Float64Array(mYear.n), noGrid: new Uint8Array(mYear.n),
+            monthOf: new Int16Array(mDays), monthDays: Int16Array.from([mDays]),
+            exportTariff: { midday: mMid, belKwhPerDay: 6.83, chargeRate: 1.3552 },
+            curtailNegative: true
+        };
+        const simDp = Amber.simulateBattery(mYear, { imp: mImp, exp: mExp, expCap: null }, mPrices, { kwh: 5, kw: 5, rte: 0.9, wear: 2, foresight: 'optimal' });
+        const simTou = Amber.simulateBattery(mYear, { imp: mImp, exp: mExp, expCap: null }, mPrices, { kwh: 5, kw: 5, rte: 0.9, wear: 2, foresight: 'tou' });
+        assert(simDp.exp[20] === 0 && simTou.exp[20] === 0,
+            `EA029 guaranteed over-BEL month curtails day-1 sub-fee slot in DP (exp=${simDp.exp[20]}) and TOU (exp=${simTou.exp[20]})`);
+    }
+
+    // 17. Capped retail plan (CovaU SolarMax: 50 kWh free cap + 30 kWh evening FiT cap) runs exact DP when caps don't bind.
+    {
+        const covau = plans.find((p) => /CovaU SolarMax/.test(p.name));
+        if (covau) {
+            const cCard = Amber.planRateCard(year, covau.config, 'NSW');
+            const cPrices = Amber.plannerBatteryPrices(year, covau, cCard, model);
+            const cImp = new Float64Array(year.n).fill(0.4);
+            for (let d = 0; d < year.days; d++) {
+                for (let s = 14; s < 22; s++) cImp[d * 48 + s] = 1.0; // morning 28c load (needs overnight 16.5c cycle)
+                for (let s = 30; s < 42; s++) cImp[d * 48 + s] = 1.0; // evening 61c load (needs midday 0c free cycle)
+            }
+            const cFlows = { imp: cImp, exp: new Float64Array(year.n), cl: new Float64Array(year.n), expCap: null };
+            const simOpt = Amber.simulateBattery(year, cFlows, cPrices, { kwh: 13.5, kw: 5, rte: 0.9, wear: 2, foresight: 'optimal' });
+            const simTou = Amber.simulateBattery(year, cFlows, cPrices, { kwh: 13.5, kw: 5, rte: 0.9, wear: 2, foresight: 'tou' });
+            const bOpt = Amber.planCardCost(year, cCard, simOpt.imp, simOpt.exp, cFlows.cl).total;
+            const bTou = Amber.planCardCost(year, cCard, simTou.imp, simTou.exp, cFlows.cl).total;
+            // Energy balance & multi-cycle (>1 cycle/day from overnight 16.5c + midday 0c free!).
+            const sumArr = (a) => a.reduce((x, v) => x + v, 0);
+            const bal = near(sumArr(simOpt.imp) - sumArr(simOpt.exp), sumArr(cImp) + simOpt.charged - simOpt.discharged, 1e-6);
+            assert(bal && simOpt.cycles > 400 && bOpt < bTou - 200,
+                `capped CovaU SolarMax uses continuous DP on non-binding days (${simOpt.cycles.toFixed(0)} cycles/yr, $${bOpt.toFixed(0)} vs TOU $${bTou.toFixed(0)})`);
+        }
+    }
+
+    // 18. plannerExtraLoads flags hwSkippedNoCl when controlled-load hot water is chosen without a CL circuit.
+    {
+        const noClYear = Object.assign({}, year, { hasCl: false });
+        const hwNoCl = Amber.plannerExtraLoads(noClYear, { hotWater: { from: 'controlled', runAt: 'solar' } }, 'Australia/Sydney');
+        const hwWithCl = Amber.plannerExtraLoads(year, { hotWater: { from: 'controlled', runAt: 'solar' } }, 'Australia/Sydney');
+        assert(hwNoCl.hwSkippedNoCl === true && hwNoCl.kwh.hotWater === 0 && hwWithCl.hwSkippedNoCl === false && hwWithCl.kwh.hotWater > 0,
+            `controlled hot water without CL circuit sets hwSkippedNoCl (${hwNoCl.hwSkippedNoCl}, ${hwNoCl.kwh.hotWater} kWh)`);
+    }
 }
 
 Promise.all(pending).then(finish, (err) => { console.error(err); failed += 1; finish(); });

@@ -292,7 +292,14 @@
         });
         $('planInputs').addEventListener('change', saveSettings);
         $('planRun').addEventListener('click', run);
-        $('planRankBy').addEventListener('change', () => { saveSettings(); if (ui.results) renderOptions(); });
+        $('planRankBy').addEventListener('change', () => {
+            saveSettings();
+            if (ui.results) {
+                renderRecommendation();
+                renderOptions();
+                renderDetail();
+            }
+        });
         $('planDataStatus').addEventListener('click', (e) => {
             const go = e.target.closest('[data-plan-go]');
             if (go) app().selectTab(go.getAttribute('data-plan-go'));
@@ -524,11 +531,17 @@
     function analyse(res, o) {
         const rows = res.rows;
         const at = (s, b, p) => rows.find((x) => x.solarKw === s && x.batteryKwh === b && x.plan === p);
-        const free = rows.filter((x) => x.solarKw === 0 && x.batteryKwh === 0 && o.allow.has(x.plan)).reduce((a, b) => (b.bill < a.bill ? b : a));
+        const freeRow = rows.filter((x) => x.solarKw === 0 && x.batteryKwh === 0 && o.allow.has(x.plan)).reduce((a, b) => (b.bill < a.bill ? b : a));
         // Every option is measured against one yardstick, whatever is fixed: nothing new on the plan
         // to compare against, or on whichever plan is cheapest with nothing new (switching is free).
-        const compare = (o.compareWith && at(0, 0, o.compareWith)) || free;
-        const base = compare.bill;
+        const compareRow = (o.compareWith && at(0, 0, o.compareWith)) || freeRow;
+        const base = compareRow.bill;
+        const enrich = (r) => {
+            const opt = optionFor(rows, o.f, base, compareRow, r);
+            return Object.assign({}, r, { opt, fin: Amber.plannerFinance(opt, o.f), saving: base - r.bill });
+        };
+        const compare = enrich(compareRow);
+        const free = freeRow === compareRow ? compare : enrich(freeRow);
         const solarFixed = o.solarMode === 'fixed' ? o.solarSizes[1] : null;
         const options = rows.filter((r) => {
             if (o.solarMode === 'none' && r.solarKw !== 0) return false;
@@ -537,10 +550,7 @@
             if (o.batteryMode === 'fixed' && r.batteryKwh !== o.fixedBattery) return false;
             if (!o.allow.has(r.plan)) return false;
             return true;
-        }).map((r) => {
-            const opt = optionFor(rows, o.f, base, compare, r);
-            return Object.assign({}, r, { opt, fin: Amber.plannerFinance(opt, o.f), saving: base - r.bill });
-        });
+        }).map((r) => (r === compareRow ? compare : (r === freeRow ? free : enrich(r))));
         return Object.assign({ res, rows, base, free, compare, options }, o);
     }
 
@@ -780,6 +790,9 @@
                 ? ` About ${Math.round(r.loads.evShortfall).toLocaleString('en-AU')} kWh/yr of car charging didn't fit in the chosen charging window at 7 kW.`
                 : '';
             lines.push(`<p class="text-sm text-gray-600">Your planned changes add ${Math.round(added).toLocaleString('en-AU')} kWh a year to every option (car ${Math.round(k.ev)}, hot water ${Math.round(k.hotWater)}, heating ${Math.round(k.heating)}, cooking ${Math.round(k.cooking)})${r.loads.gasSaving > 0 ? `, and you'd stop paying about ${dollars(r.loads.gasSaving)} a year for gas` : ''}.${evShort}</p>`);
+        }
+        if (r.loads.hwSkippedNoCl) {
+            lines.push('<p class="text-sm text-gray-600">Heat-pump hot water was skipped: your readings don\'t have a separate controlled-load circuit for an existing electric tank.</p>');
         }
         const kit = hardware ? best : ranked().filter((x) => x.solarKw > 0 || x.batteryKwh > 0).sort((a, b) => b.fin.npv - a.fin.npv)[0];
         const keen = kit ? keenHtml(kit, hardware ? 'How keen to be' : 'New panels or a battery') : '';
@@ -1027,7 +1040,7 @@
             const offNew = Math.max(0, (ev.switchedOff || 0) - (base.switchedOff || 0));
             const sentOut = Math.max(0, f.solarKwh - f.solarSelf - lost - offNew);
             const parts = [`${k(f.solarSelf)} (${pct(f.solarSelf)}%) is used at home as it's made`, `${k(sentOut)} (${pct(sentOut)}%) goes to the battery or the grid`,
-                `${k(lost)} (${pct(lost)}%) is lost because the ${num('planExportLimit')} kW export limit is already used`];
+                `${k(lost)} (${pct(lost)}%) is lost because the ${r.setup.exportLimit} kW export limit is already used`];
             if (offNew > 1) parts.push(`${k(offNew)} (${pct(offNew)}%) isn't sent because the feed-in price is negative then (the panels switch off)`);
             if (clipped > 1) parts.push(`${k(clipped)} (${pct(clipped)}%) is clipped by the inverter on the sunniest middays`);
             let negative = '';
@@ -1073,7 +1086,7 @@
         if (x.solarKw > 0) {
             const f = ev.flows;
             const viaBattery = ev.sim ? ev.sim.charged - ev.sim.gridCharged : 0;
-            facts.push(`New panels make ${Math.round(f.solarKwh).toLocaleString('en-AU')} kWh a year: ${Math.round(f.solarSelf).toLocaleString('en-AU')} used straight away${viaBattery > 0 ? `, the battery stores up to ${Math.round(viaBattery).toLocaleString('en-AU')} of what would have been sent out` : ''}${lostToLimit(ev) > 1 ? `, and ${Math.round(lostToLimit(ev)).toLocaleString('en-AU')} kWh is lost to the ${num('planExportLimit')} kW export limit` : ''}.`);
+            facts.push(`New panels make ${Math.round(f.solarKwh).toLocaleString('en-AU')} kWh a year: ${Math.round(f.solarSelf).toLocaleString('en-AU')} used straight away${viaBattery > 0 ? `, the battery stores up to ${Math.round(viaBattery).toLocaleString('en-AU')} of what would have been sent out` : ''}${lostToLimit(ev) > 1 ? `, and ${Math.round(lostToLimit(ev)).toLocaleString('en-AU')} kWh is lost to the ${r.setup.exportLimit} kW export limit` : ''}.`);
         }
         if (ev.sim) {
             const which = r.existing.kwh > 0 ? (x.batteryKwh > 0 ? `Your ${kwh(r.existing.kwh)} battery and the new one together` : `Your ${kwh(r.existing.kwh)} battery`) : 'The battery';
@@ -1230,7 +1243,7 @@
                 ? 'optimal foresight (full-day price knowledge)'
                 : r.foresight === 'tou'
                     ? 'simple time-of-use rules'
-                    : 'realistic forecast (6-hour rolling lookahead, smoothed spikes, 8% backup buffer)';
+                    : 'realistic forecast (6-hour rolling lookahead, smoothed wholesale forecast, 8% forecast-error margin)';
             facts.push(['Battery dispatch', modeText]);
         }
         facts.push(['Export limit', `${s.exportLimit} kW`]);
@@ -1318,11 +1331,10 @@
     function renderAssumptions() {
         const r = ui.results;
         const y = ui.year;
-        const town = Amber.SOLAR_LOCATIONS.find((l) => l.id === $('planLocation').value);
         const items = [
             `Next year is your readings from ${fmtDate(y.first)} to ${fmtDate(y.last)} with the changes you entered, priced at today's plan rates (${r.plans.length - 1} plans for your network, prices as at ${pricesAsAtText(r.plans)}). Amber uses its prices over those same 12 months: a different year's wholesale prices could make it cheaper or dearer.`,
             'Each option is worked out half hour by half hour, with every plan\'s daily charges, free windows, caps and demand charges, the same way as the Compare tab.',
-            r.weather ? `New panels: a typical year of sunshine for ${town ? town.name : 'your area'} (PVGIS, EU Joint Research Centre), matched to PVGIS's own yield, with ${num('planShading')}% shade. West-facing panels may come out a little low: that weather data has cloudier afternoons than mornings. The inverter is assumed to be 75% of the panel size (panels up to 133% of the inverter, as most installers fit them); each option shows the sizes to ask for.` : 'No new panels.',
+            r.weather ? `New panels: a typical year of sunshine for ${r.setup.town} (PVGIS, EU Joint Research Centre), matched to PVGIS's own yield, with ${r.setup.shading}% shade. West-facing panels may come out a little low: that weather data has cloudier afternoons than mornings. The inverter is assumed to be 75% of the panel size (panels up to 133% of the inverter, as most installers fit them); each option shows the sizes to ask for.` : 'No new panels.',
             r.existing.kwh > 0
                 ? `Your ${kwh(r.existing.kwh)} battery is taken out of your readings (an estimate: the meter can't see what it covers at home, so that comes from its size, the days it filled up and ran flat, and your use on nights it was empty), then run again on every plan, together with any new battery. Your panels stay in the readings; new ones are added on top.`
                 : 'New panels are added on top of your meter readings, so panels you already have keep doing what they did.',
@@ -1330,7 +1342,7 @@
                 ? 'The battery covers your home when power is dear, soaks up solar that would sell cheaply, charges from the grid in free or cheap hours, and sells when an export pays well. Optimal foresight assumes it knows each day\'s prices in advance, so a real battery will usually do a little worse, especially on Amber\'s price spikes.'
                 : r.foresight === 'tou'
                     ? 'The battery follows simple time-of-use rules: soaking up cheap solar, charging in cheap off-peak hours, and covering dearer hours without chasing wholesale spikes.'
-                    : 'The battery uses a realistic rolling 6-hour forecast (like Amber\'s SmartShift): it covers dear evening usage, soaks up cheap solar, charges in cheap or free hours, discounts sudden wholesale spikes rather than trading them with hindsight, and keeps an 8% backup buffer. Change "Battery dispatch foresight" under "Roof and panels" to compare against optimal foresight or simple time-of-use rules.',
+                    : 'The battery uses a realistic rolling 6-hour forecast (like Amber\'s SmartShift): it covers dear evening usage, soaks up cheap solar, charges in cheap or free hours, smooths and discounts wholesale spikes rather than trading them with hindsight, and keeps an 8% forecast-error margin (separate from any blackout reserve). Change "Battery dispatch foresight" under "Roof and panels" to compare against optimal foresight or simple time-of-use rules.',
             `Money: prices rise ${r.f.escalation}% a year; the battery loses ${r.f.batteryFade}% of its capacity a year and is replaced after ${r.f.batteryLife} years; the inverter after ${r.f.inverterLife}; panels lose ${r.f.solarDegradation}% a year. "Worth" is today's money at ${r.f.discount}% a year.`,
             r.switchOff
                 ? 'When a feed-in price is negative (on Amber it happens in the middle of sunny days), a battery soaks up what it can and the panels switch off for the rest, so nothing is paid to export. That takes a "curtailable" inverter, one Amber can switch off remotely. Untick "Panels switch off when the feed-in price is negative" if yours can\'t.'
