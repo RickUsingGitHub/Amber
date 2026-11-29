@@ -95,8 +95,8 @@
             defaultTariff: 'BLNRSS2', defaultControlled: 'BLNC1AU',
             tariffs: {
                 BLNRSS2: { name: 'Residential time of use (Sun Soaker)', daily: 147.04, bands: [band(17.96, [w('07:00', '10:00'), w('15:00', '22:00')])], rate: 6.33 },
-                // Monthly kVA demand (519.25 c/kVA/month), taken as kW and spread over weekdays.
-                BLND1AR: { name: 'Residential time of use demand', daily: 147.04, bands: [band(10.84, [w('17:00', '20:00', WD)]), band(7.37, [w('07:00', '17:00', WD), w('20:00', '22:00', WD)])], rate: 4.38, demand: { rate: 23.88, monthly: 519.25, window: w('17:00', '20:00', WD) } },
+                // Monthly kVA demand (519.25 c/kVA/month), taken as kW and billed evenly across calendar days of each month.
+                BLND1AR: { name: 'Residential time of use demand', daily: 147.04, bands: [band(10.84, [w('17:00', '20:00', WD)]), band(7.37, [w('07:00', '17:00', WD), w('20:00', '22:00', WD)])], rate: 4.38, demand: { rate: 17.06, monthly: 519.25, window: w('17:00', '20:00', WD) } },
                 BLNN2AU: { name: 'Residential anytime (closed)', daily: 147.04, rate: 14.55 }
             },
             exportTariffs: {
@@ -248,13 +248,13 @@
             controlled: { NEE30: { name: 'Dedicated circuit', daily: 0, rate: 4.90 } }
         },
         tasnetworks: {
-            name: 'TasNetworks', state: 'TAS', region: 'TAS1', lossFactor: 1.051,
+            name: 'TasNetworks', state: 'TAS', region: 'TAS1', clock: 'nem', lossFactor: 1.051,
             metering: 35.10, charges: { environmental: 0.94, market: 1.02, hedging: 1.00, greenPower: 0.73 }, priceCap: 15.60,
             nmiPrefixes: ['8000', '8590', 'T000'],
             defaultTariff: 'TAS93', defaultControlled: 'TAS61',
             tariffs: {
                 TAS93: { name: 'Residential time of use (Tariff 93)', daily: 86.65, bands: [band(19.86, [w('07:00', '10:00', WD), w('16:00', '21:00', WD)])], rate: 5.33 },
-                TAS87: { name: 'Residential time of use demand (Tariff 87)', daily: 83.62, bands: [band(10.22, [w('07:00', '10:00', WD), w('16:00', '21:00', WD)])], rate: 3.80, demand: { rate: 24.41, window: w('16:00', '21:00', WD) } },
+                TAS87: { name: 'Residential time of use demand (Tariff 87)', daily: 83.62, bands: [band(10.22, [w('07:00', '10:00', WD), w('16:00', '21:00', WD)])], rate: 3.80, demand: { rate: 24.41, windows: [w('07:00', '10:00', WD), w('16:00', '21:00', WD)] } },
                 TAS31: { name: 'Residential light and power (Tariff 31)', daily: 84.66, rate: 13.50 }
             },
             exportTariffs: {},

@@ -219,5 +219,51 @@ assert(fromName.start === '2026-08-01' && fromName.end === '2026-08-31' && fromN
 const viaFile = Amber.parseAmberBillText('Usage 744.00 kWh 0.2000 $/kWh $148.80\nCHARGES TOTAL $254.95', '20260801-20260831.pdf').check;
 assert(viaFile.ok && viaFile.periodFromFileName, 'bill check ok with period from file name');
 
+// Regression tests: negative usage/totals, split-period export summing, summary Solar Exports $/kWh,
+// rejecting Export Charge Energy as feed-in, and periodTotals(billPeriod) ignoring What-If overlay.
+{
+    const negBill = Amber.parseAmberBillText(`
+Billing Period: 31 days (01/08/2026 - 31/08/2026)
+Usage 400.00 kWh -0.0500 $/kWh -$20.00
+Network Daily Supply Charges 31 days 1.0000 $/Day $31.00
+Amber Monthly Subscription $23.16
+GST - 10% $3.42
+CHARGES TOTAL -$12.50
+YOUR EXPORT CREDITS
+Solar Exports 01 Aug - 15 Aug 50.00 kWh 0.1000 $5.00
+Solar Exports 16 Aug - 31 Aug 60.00 kWh 0.1000 $6.00
+Export Totals (excl GST): $11.00
+`).check;
+    assert(negBill.usageCost === -20 && negBill.chargesTotal === -12.5,
+        `negative usage ($${negBill.usageCost}) and negative CHARGES TOTAL ($${negBill.chargesTotal}) preserve sign`);
+    assert(negBill.feedInKwh === 110 && negBill.feedInCredit === 11,
+        `split-period Solar Exports rows sum kWh (got ${negBill.feedInKwh} kWh, $${negBill.feedInCredit})`);
+
+    const summaryFit = Amber.parseAmberBillText(`
+Billing Period: 31 days (01/08/2026 - 31/08/2026)
+Usage 300.00 kWh 0.2000 $/kWh $60.00
+CHARGES TOTAL $100.00
+CREDITS SUMMARY
+Solar Exports 215.50 kWh 0.0500 $/kWh $10.78
+`).check;
+    assert(summaryFit.feedInKwh === 215.5 && summaryFit.feedInCredit === 10.78,
+        `summary-only Solar Exports parsed (${summaryFit.feedInKwh} kWh, $${summaryFit.feedInCredit})`);
+
+    const exportChargeOnly = Amber.parseAmberBillText(`
+Billing Period: 31 days (01/08/2026 - 31/08/2026)
+Usage 300.00 kWh 0.2000 $/kWh $60.00
+Export Charge Energy 100.00 kWh $1.36
+CHARGES TOTAL $100.00
+`).check;
+    assert(exportChargeOnly.feedInKwh === null && exportChargeOnly.feedInCredit === null,
+        'Export Charge Energy is not mistaken for Solar Feed-in credit');
+
+    // periodTotals with billPeriod: true uses baseKwh so What-If EV loads do not distort Bill? checks.
+    const wiCt = julyData();
+    Amber.applyWhatIfLoads(wiCt, { evKm: 15000, evCharge: 'overnight' }, 'NSW');
+    const billTot = Amber.periodTotals(wiCt, '2025-07-01', '2025-07-31', { amberRates: rates, state: 'NSW', billPeriod: true });
+    assert(near(billTot.importKwh, 744, 1e-4), `periodTotals(billPeriod) uses baseKwh despite What-If overlay (got ${billTot.importKwh})`);
+}
+
 if (failed) { console.error(`${failed} bill check test(s) failed`); process.exit(1); }
 console.log('bill check tests passed');

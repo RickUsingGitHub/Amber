@@ -25,7 +25,9 @@ const OUT = path.join(__dirname, '..', 'data', 'prices');
 
 function arg(name, fallback) {
     const i = process.argv.indexOf(name);
-    return i >= 0 ? process.argv[i + 1] : fallback;
+    if (i < 0 || i + 1 >= process.argv.length) return fallback;
+    const val = process.argv[i + 1];
+    return val && !val.startsWith('--') ? val : fallback;
 }
 
 function nemNow() {
@@ -47,7 +49,7 @@ function monthsBetween(from, to) {
 function download(region, month) {
     const url = `https://www.aemo.com.au/aemo/data/nem/priceanddemand/PRICE_AND_DEMAND_${month.replace('-', '')}_${region}.csv`;
     try {
-        return execFileSync('curl', ['-sS', '-L', '--fail', '-m', '60', '-A', 'Mozilla/5.0 (amber-compare price update)', url], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+        return execFileSync('curl', ['-sS', '-L', '--fail', '--retry', '2', '--retry-delay', '3', '-m', '60', '-A', 'Mozilla/5.0 (amber-compare price update)', url], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     } catch (err) {
         console.warn(`  ${region} ${month}: download failed (${String(err.message).split('\n')[0]})`);
         return null;
@@ -67,8 +69,8 @@ function parse(csv, month) {
         const i = Math.round((t - start) / 300000) - 1;
         const v = parseFloat(f[3]);
         if (i >= 0 && i < rrp.length && Number.isFinite(v)) {
+            if (rrp[i] === null) rows += 1;
             rrp[i] = Math.round(v * 100) / 100;
-            rows += 1;
         }
     });
     return { rrp, rows, complete: rows === rrp.length };
@@ -77,13 +79,17 @@ function parse(csv, month) {
 function main() {
     const to = arg('--to', nemNow());
     const from = arg('--from', '2024-10');
-    const refresh = parseInt(arg('--refresh', '2'), 10);
+    const rawRefresh = parseInt(arg('--refresh', '2'), 10);
+    const refresh = Number.isFinite(rawRefresh) ? Math.max(0, rawRefresh) : 2;
     const months = monthsBetween(from, to);
-    const recent = new Set(months.slice(-refresh));
+    const recent = new Set(refresh > 0 ? months.slice(-refresh) : []);
     const indexPath = path.join(OUT, 'index.json');
     const index = fs.existsSync(indexPath) ? JSON.parse(fs.readFileSync(indexPath, 'utf8')) : { regions: {} };
     index.regions = index.regions || {};
     let changed = 0;
+    let indexChanged = false;
+    let attempted = 0;
+    let failed = 0;
     REGIONS.forEach((region) => {
         const dir = path.join(OUT, region);
         fs.mkdirSync(dir, { recursive: true });
@@ -92,10 +98,11 @@ function main() {
             const file = path.join(dir, `${month}.json`);
             const have = info.months[month];
             if (have && have.complete && fs.existsSync(file) && !recent.has(month)) return;
+            attempted += 1;
             const csv = download(region, month);
-            if (!csv) return;
+            if (!csv) { failed += 1; return; }
             const parsed = parse(csv, month);
-            if (!parsed.rows) return;
+            if (!parsed.rows) { failed += 1; return; }
             // A cut-off or partial download must never replace prices we already have.
             if (have && fs.existsSync(file) && parsed.rows < (have.intervals || 0)) {
                 console.warn(`  ${region} ${month}: download has ${parsed.rows} intervals, fewer than the ${have.intervals} saved; keeping the saved file`);
@@ -107,17 +114,29 @@ function main() {
                 fs.writeFileSync(file, body);
                 changed += 1;
             }
-            info.months[month] = { intervals: parsed.rows, complete: parsed.complete };
+            if (!have || have.intervals !== parsed.rows || have.complete !== parsed.complete) {
+                info.months[month] = { intervals: parsed.rows, complete: parsed.complete };
+                indexChanged = true;
+            }
             console.log(`  ${region} ${month}: ${parsed.rows} intervals${parsed.complete ? '' : ' (part month)'}`);
         });
         const all = Object.keys(info.months).sort();
-        info.first = all[0] || null;
-        info.last = all[all.length - 1] || null;
+        const first = all[0] || null;
+        const last = all[all.length - 1] || null;
+        if (info.first !== first || info.last !== last) {
+            info.first = first;
+            info.last = last;
+            indexChanged = true;
+        }
     });
-    if (changed) {
+    if (changed || indexChanged) {
         index.updated = new Date().toISOString();
         index.source = 'AEMO aggregated price and demand data (5-minute RRP, $/MWh, interval end in NEM time)';
         fs.writeFileSync(indexPath, JSON.stringify(index, null, 1));
+    }
+    if (attempted > 0 && (failed === attempted || (failed > 0 && process.env.CI))) {
+        console.error(`${failed} of ${attempted} price download(s) failed.`);
+        process.exitCode = 1;
     }
     console.log(changed ? `${changed} month file(s) updated.` : 'No changes.');
 }

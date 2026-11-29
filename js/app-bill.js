@@ -75,7 +75,10 @@
         app.saveAllSettings();
         const gstNote = parsed.exGst ? ' The bill shows prices without GST, so 10% was added.' : '';
         const billNote = billOk ? ' The bill is checked on the Bill? tab.' : '';
-        const yearNote = earlier ? ' The bill is from before 1 July 2026, so these went into last year\'s charges.' : '';
+        const spansFy = !!(parsed.check && parsed.check.start && parsed.check.end
+            && parsed.check.start < Amber.AMBER_RATES_CHANGE_DATE && parsed.check.end >= Amber.AMBER_RATES_CHANGE_DATE);
+        const yearNote = earlier ? ' The bill is from before 1 July 2026, so these went into last year\'s charges.'
+            : (spansFy ? ' This bill spans 1 July 2026, so the newer rates went into the current fields; check "Before 1 July 2026" too.' : '');
         setAmberBillStatus(`Prefilled from your bill (including GST): ${parsed.found.join(', ')}.${yearNote}${gstNote} Change any box that looks wrong.${billNote}`, false);
         if (state.cachedChannelData && state.lastFetchedStartDate && !state.fetching) app.recalculateAndShow(true);
         showBill();
@@ -85,7 +88,10 @@
         if (!file) return;
         const current = app.selectedSite();
         if (current && current.local) {
-            setAmberBillStatus('The selected site is a household imported from NEM12. Choose your Amber site above, then load the bill.', true);
+            const msg = 'The selected site is a household imported from NEM12. Choose your Amber site on the Start tab, then load the bill.';
+            setAmberBillStatus(msg, true);
+            state.billCheckError = { name: file.name, message: msg };
+            renderBillCheck();
             ['amberBillFile', 'billCheckFile'].forEach((id) => { const input = $(id); if (input) input.value = ''; });
             return;
         }
@@ -116,18 +122,23 @@
 
     function billPeriodLoaded(bill) {
         const site = app.selectedSite();
-        return !!(bill && state.cachedChannelData && state.lastFetchedStartDate && !(site && site.local)
+        return !!(bill && site && !site.local && state.cachedChannelData && state.lastFetchedStartDate
+            && state.lastFetchedSiteId === site.id
             && state.lastFetchedStartDate <= bill.start && state.lastFetchedEndDate >= bill.end);
     }
 
-    const billKey = (bill) => (bill ? `${bill.start}|${bill.end}` : '');
+    const billKey = (bill, site) => (bill ? `${(site && site.id) || ''}|${bill.start}|${bill.end}` : '');
 
     /** The readings to check a bill against: the results on show if they cover it, else its own. */
     function billChannelData(bill) {
+        const site = app.selectedSite();
+        if (!site || site.local) return null;
         if (billPeriodLoaded(bill)) return state.cachedChannelData;
         const own = state.billData;
-        return own && own.key === billKey(bill) && own.channelData ? own.channelData : null;
+        return own && own.key === billKey(bill, site) && own.siteId === site.id && own.channelData ? own.channelData : null;
     }
+
+    let billLoadRun = 0;
 
     /**
      * Load the saved bill's period for the bill check, unless the results on show already cover
@@ -136,37 +147,42 @@
      */
     async function ensureBillLoaded(opts) {
         const bill = state.billCheck;
-        const key = billKey(bill);
+        const initialSite = app.selectedSite();
+        const startKey = billKey(bill, initialSite);
         const fromTab = !!(opts && opts.fromTab);
-        const own = state.billData && state.billData.key === key ? state.billData : null;
+        const own = state.billData && (state.billData.key === startKey || (state.billData.loading && state.billData.key === billKey(bill, null))) ? state.billData : null;
         const apiKey = $('apiKey').value.trim();
         if (!billPeriodFinished(bill) || billChannelData(bill) || !apiKey || (own && (own.loading || (fromTab && own.error)))) {
             renderBillCheck();
             return;
         }
-        state.billData = { key, loading: true };
+        const run = ++billLoadRun;
+        state.billData = { key: startKey, loading: true, run };
         renderBillCheck();
         let result;
+        let finalSite = initialSite;
         try {
             if (!state.sites.some((site) => !site.local) || state.sitesApiKey !== apiKey) {
                 app.populateSites(await Amber.fetchSites(apiKey));
                 state.sitesApiKey = apiKey;
             }
-            const site = app.selectedSite();
-            if (!site || site.local) throw new Error('The selected site is a household imported from NEM12. Choose your Amber site on the Start tab to check this bill.');
-            const loaded = await app.loadReadings(site, apiKey, bill.start, bill.end);
+            if (run !== billLoadRun) return;
+            finalSite = app.selectedSite();
+            if (!finalSite || finalSite.local) throw new Error('The selected site is a household imported from NEM12. Choose your Amber site on the Start tab to check this bill.');
+            const loaded = await app.loadReadings(finalSite, apiKey, bill.start, bill.end);
             if (!loaded.items.length) throw new Error(loaded.chunkErrors.length ? app.failedChunksMessage(loaded.failedRanges, loaded.chunkErrors) : 'Amber has no meter data for these dates.');
             const channelData = {};
-            (site.channels || []).forEach((c) => { channelData[c.identifier] = Amber.emptyChannel(c); });
+            (finalSite.channels || []).forEach((c) => { channelData[c.identifier] = Amber.emptyChannel(c); });
             Amber.processUsageData(loaded.items, channelData, true);
             Object.values(channelData).forEach((c) => c.usageData.sort((x, y) => x.nemTime.localeCompare(y.nemTime)));
-            result = { key, siteId: site.id, channelData, warning: loaded.chunkErrors.length ? app.failedChunksMessage(loaded.failedRanges, loaded.chunkErrors) : '' };
+            result = { key: billKey(bill, finalSite), siteId: finalSite.id, channelData, warning: loaded.chunkErrors.length ? app.failedChunksMessage(loaded.failedRanges, loaded.chunkErrors) : '' };
         } catch (err) {
             console.error(err);
-            result = { key, error: err && err.message ? err.message : 'Something went wrong.' };
+            result = { key: billKey(bill, finalSite || app.selectedSite()), error: err && err.message ? err.message : 'Something went wrong.' };
         }
-        // A different bill (or none) since this started: its result isn't wanted any more.
-        if (!state.billData || state.billData.key !== key || billKey(state.billCheck) !== key) return;
+        // A different bill, site, or newer request arrived since this started: discard stale result.
+        const activeSite = app.selectedSite();
+        if (run !== billLoadRun || state.billCheck !== bill || (finalSite && activeSite && finalSite.id !== activeSite.id)) return;
         state.billData = result;
         renderBillCheck();
     }
@@ -196,8 +212,9 @@
         }
         const days = Amber.inclusiveDayCount(bill.start, bill.end);
         $('billCheckPeriod').textContent = `Bill period: ${app.fmtDate(bill.start)} to ${app.fmtDate(bill.end)} (${days} days${bill.periodFromFileName ? ', from the file name' : ''}). Bill charges are shown without GST, and so are the figures from your meter readings.`;
+        const site = app.selectedSite();
         const data = billChannelData(bill);
-        const own = state.billData && state.billData.key === billKey(bill) ? state.billData : null;
+        const own = state.billData && (state.billData.key === billKey(bill, site) || (state.billData.loading && state.billData.key === billKey(bill, null))) ? state.billData : null;
         if (!data) {
             let msg;
             if (!billPeriodFinished(bill)) {

@@ -44,6 +44,11 @@ assert(!notLoaded.length, `index.html loads every file in js/${notLoaded.length 
 assert(!missing.length && !twice.length, `every js/ script tag in index.html names one file, once${missing.concat(twice).length ? ` (check: ${missing.concat(twice).join(', ')})` : ''}`);
 assert(loaded[loaded.length - 1] === 'app.js', 'app.js is the last script (it starts the page)');
 
+const sw = fs.readFileSync(path.join(root, 'sw.js'), 'utf8');
+const swScripts = (sw.match(/js\/[A-Za-z0-9_-]+\.js/g) || []).map((s) => s.slice(3));
+const missingInSw = loaded.filter((name) => !swScripts.includes(name));
+assert(!missingInSw.length, `sw.js APP_SHELL caches every js/ script loaded by index.html${missingInSw.length ? ` (missing: ${missingInSw.join(', ')})` : ''}`);
+
 // ---------- Amber.app: what the page controller's files share ----------
 
 const appFiles = files.filter((name) => name === 'app.js' || name.startsWith('app-'));

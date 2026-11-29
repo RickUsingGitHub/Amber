@@ -2,6 +2,7 @@
 
 require('../js/constants.js');
 require('../js/time.js');
+require('../js/networks.js');
 require('../js/templates.js');
 require('../js/costs.js');
 require('../js/api.js');
@@ -78,7 +79,7 @@ const clockA = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 const clockB = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 assert(clockA === clockB, 'clock parts are cached on the usage item');
 assert(clockA.hours === 17, 'cached Melbourne DST hour is 17');
-assert(Amber.APP_VERSION === '1.74', 'app version is 1.74');
+assert(Amber.APP_VERSION === '1.75', 'app version is 1.75');
 {
     // The yearly price update (each 1 July: templates.js, networks.js, Amber's charges in constants.js,
     // see REVIEW.md "Yearly maintenance") is due. This fails once the prices are 13 months old.
@@ -261,6 +262,76 @@ let clockChecks = 0;
     });
 });
 assert(clockMismatches === 0, `local clock matches Intl across DST changes (${clockMismatches}/${clockChecks} mismatches)`);
+
+// Regression tests: 23:59 midnight coverage, SA/QLD TOU templates, CDR parser, TOU CL fallback, local NEM12 export tariff.
+assert(Amber.timeInWindow({ timeValue: 2330 }, '16:00', '23:59') === true && Amber.timeInWindow({ timeValue: 2355 }, '16:00', '23:59') === true && Amber.timeInWindow({ timeValue: 0 }, '16:00', '23:59') === false,
+    'timeInWindow treats 23:59 end as midnight (24:00)');
+{
+    const bad2400 = [];
+    Object.keys(Amber.supplierTemplates).forEach((st) => {
+        Object.keys(Amber.supplierTemplates[st]).forEach((name) => {
+            const p = Amber.supplierTemplates[st][name];
+            if (!p || !p.tou) return;
+            Object.keys(p.tou).forEach((band) => {
+                (p.tou[band].windows || []).forEach((w) => {
+                    if (w.end === '24:00') bad2400.push(`${st}/${name}/${band}`);
+                });
+            });
+        });
+    });
+    assert(bad2400.length === 0, `no built-in TOU template uses 24:00 (${bad2400.join(', ')})`);
+    const saTou = Amber.supplierTemplates.SA['2026-27 DMO (SA Power Networks, TOU)'];
+    assert(Amber.otherRateForItem({ nemTime: '2026-07-07T23:45:00+10:00', processedTime: true }, 'general', saTou, 'SA') === saTou.tou.peak.rate,
+        'SA TOU peak covers 23:15 ACST (up to midnight)');
+    const ovoQld = Amber.supplierTemplates.QLD['OVO The One Plan (Energex, TOU)'];
+    assert(Amber.otherRateForItem({ nemTime: '2026-07-07T23:30:00+10:00', processedTime: true }, 'general', ovoQld, 'QLD') === ovoQld.tou.shoulder.rate
+        && Amber.otherRateForItem({ nemTime: '2026-07-07T02:00:00+10:00', processedTime: true }, 'general', ovoQld, 'QLD') === ovoQld.tou.shoulder.rate,
+        'OVO QLD TOU shoulder wraps cleanly across midnight (21:00–11:00)');
+}
+{
+    const cdr = Amber.parseCdrPlan({
+        planData: {
+            displayName: 'CDR Edge Cases',
+            brandName: 'TestCo',
+            geography: { distributors: ['Ausgrid'] },
+            electricityContract: {
+                pricingModel: 'TIME_OF_USE',
+                tariffPeriod: [{
+                    dailySupplyCharges: '1.00',
+                    rateBlockUType: 'timeOfUseRates',
+                    timeOfUseRates: [
+                        { type: 'OFF_PEAK', rates: [{ unitPrice: '0.08' }], timeVariations: [{ days: ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'], startTime: '00:00', endTime: '06:00' }] },
+                        { type: 'OFF_PEAK', rates: [{ unitPrice: '0.25' }], timeVariations: [] },
+                        { type: 'PEAK', rates: [{ unitPrice: '0.50' }], timeVariations: [{ days: ['MON', 'TUE', 'WED', 'THU', 'FRI'], startTime: '16:00', endTime: '23:59' }] }
+                    ],
+                    demandCharges: [{ amount: '12.50', chargePeriod: 'MONTH', days: ['MON', 'TUE', 'WED', 'THU', 'FRI'], startTime: '15:00', endTime: '21:00' }]
+                }],
+                solarFeedInTariff: [
+                    { payerType: 'GOVERNMENT', tariffUType: 'singleTariff', singleTariff: { rates: [{ unitPrice: '0.44' }] } },
+                    { payerType: 'RETAILER', tariffUType: 'timeVaryingTariffs', timeVaryingTariffs: [
+                        { rates: [{ unitPrice: '0.04' }], timeVariations: [] },
+                        { rates: [{ unitPrice: '0.12' }], timeVariations: [{ days: ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'], startTime: '16:00', endTime: '21:00' }] }
+                    ] }
+                ]
+            }
+        }
+    });
+    assert(cdr && cdr.ok, 'CDR edge-case plan parsed');
+    assert(Math.abs(cdr.plan.demand.r - (12.50 * 110 / 30.4375)) < 0.02, `CDR monthly demand $12.50/kW/month converts to ~45.17 c/kW/day (got ${cdr.plan.demand.r})`);
+    assert(Math.abs(cdr.plan.tou.offpeak.rate - 27.5) < 0.02 && Math.abs(cdr.plan.tou.superOffpeak.rate - 8.8) < 0.02,
+        `CDR OFF_PEAK order-independent: base ${cdr.plan.tou.offpeak.rate}c, super ${cdr.plan.tou.superOffpeak.rate}c`);
+    assert(Math.abs(cdr.plan.feedIn - 4) < 0.02 && cdr.plan.feedInWindows.length === 1 && Math.abs(cdr.plan.feedInWindows[0].rate - 12) < 0.02,
+        'CDR solarFeedInTariff prefers RETAILER over GOVERNMENT and parses array timeVaryingTariffs');
+    assert(cdr.plan.tou.peak.windows[0].end === '23:59', 'CDR 23:59 end time preserved as 23:59 for <input type="time">');
+}
+{
+    const touNoCl = { rateType: 'tou', clock: 'nem', flat: 33, cl: 0, tou: { peak: { rate: 50, windows: [] }, offpeak: { rate: 22 } } };
+    assert(Amber.otherRateForItem({ nemTime: '2026-07-07T02:00:00+10:00', processedTime: true }, 'controlledLoad', touNoCl, 'NSW') === 22,
+        'TOU plan with cl=0 falls back to offpeak rate instead of $0');
+    const localNoExport = { local: true, network: 'Ausgrid', estimate: { exportCode: '' }, channels: [{ type: 'feedIn' }] };
+    assert(Amber.resolveExportTariff(localNoExport, { type: 'feedIn' }) === null,
+        'local NEM12 Ausgrid site with exportCode="" does not force EA029');
+}
 
 if (failed) {
     console.error(`\n${failed} assertion(s) failed`);

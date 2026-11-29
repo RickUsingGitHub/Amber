@@ -12,7 +12,7 @@
         presets: 'Shortcuts for common periods. "Last 12 months" needs a year of history: Amber\'s connection only reaches back about 3 months, so import your usage file on the Start tab first.',
         compareBtn: 'Gets your meter readings for these dates (from Amber, or from what\'s already saved in this browser) and works out what they cost on Amber and on the plan you\'re comparing with. Results appear on the Compare and Usage tabs.',
         gst: 'GST is the 10% tax on your bill. On: totals include GST, the same as your bill. Off: totals without GST. Solar feed-in credits have no GST either way.',
-        exportMenu: 'Download the numbers as a spreadsheet file (CSV) that opens in Excel, Numbers or Google Sheets.',
+        exportMenu: 'Download your readings or tables as CSV spreadsheets, save a privacy-safe PNG summary card, or copy a plain-English summary.',
         settings: 'Housekeeping: clear the meter readings saved in this browser, or delete plans you typed in yourself.',
 
         // ---------- Start tab ----------
@@ -43,6 +43,7 @@
         planName: 'A name for your own plan so you can find it in the list again later. Saved in this browser only.',
         cdrPlanFile: 'Import a JSON plan file from the Australian Energy Regulator\'s Consumer Data Right (Energy Made Easy) API or a saved Amber Compare plan JSON.',
         compareWhatIf: 'Test how adding an electric vehicle or a heat-pump hot-water system would change the cost on Amber and on every other plan for these dates.',
+        whatIfHotWater: 'Adds an estimated heat-pump hot-water load (~3 kWh/day) onto your readings during the chosen hours, so you can see how it affects Amber vs other plans.',
         rateType: 'Flat rate: the same price per kWh all day. Time of use: different prices at different times of day, usually dearer in the late afternoon and evening. Your bill shows which you\'re on.',
         dailySupply: 'The fixed amount you pay every day just to be connected, whether you use any power or not. On bills it\'s called the "supply charge" or "daily charge", in cents per day.',
         usageRate: 'What you pay for each kilowatt-hour (kWh) you use. One kWh is running a 1,000-watt heater for an hour. Bills show it in cents per kWh (c/kWh).',
@@ -51,11 +52,9 @@
         touFree: 'Some plans make power free (or very cheap) for a few hours in the middle of the day, when solar floods the grid. Set those hours here. Leave without any times if the plan doesn\'t have a free period.',
         touFreeCap: 'The most kWh a day you get free. Anything over it is charged at the price that would normally apply at that time. Leave blank if there\'s no limit.',
         touSuperOffpeak: 'An extra-cheap time, usually overnight, often sold for charging electric cars. Leave without any times if the plan doesn\'t have one.',
-        touPeak: 'The dearest time of day, usually late afternoon to evening (for example 3pm to 9pm). Add the hours, untick any days it doesn\'t apply, and pick months if it\'s seasonal.',
+        touPeak: 'The dearest time of day, usually late afternoon to evening (for example 3pm to 9pm). Add the hours and untick any days it doesn\'t apply.',
         touShoulder: 'An in-between price, usually mornings and early evenings. Many plans don\'t have one; leave it without any times.',
         touOffpeak: 'The plan\'s normal cheaper price. It applies whenever none of the times above do.',
-        addWindow: 'Adds another block of hours, for example a morning peak and an evening peak. Each block has its own days and (if seasonal) months.',
-        windowMonths: 'Months this time applies. Leave all unticked for every month.',
         feedInTou: 'Tick if the plan pays a different solar rate at different times, for example a higher rate from 4pm to 9pm. Add each time, its rate and any daily kWh limit.',
         demandToggle: 'A demand charge is based on your single busiest half hour in a set window (for example 4pm to 9pm), charged per kW for every day of the month. Running the oven, air-con and dryer at once pushes it up. Only tick this if the plan you\'re comparing has one.',
         demandRate: 'Cents per kW per day. The charge is your busiest half hour\'s average power (in kW) × this rate × the number of days.',
@@ -200,11 +199,13 @@
     }
 
     function show(btn, pin) {
+        const text = btn.getAttribute('data-help-text') || '';
+        if (!text) return;
         const b = ensureBubble();
         if (openFor && openFor !== btn) hide();
         openFor = btn;
         pinned = !!pin;
-        b.textContent = btn.getAttribute('data-help-text') || '';
+        b.textContent = text;
         b.classList.remove('hidden');
         btn.setAttribute('aria-expanded', 'true');
         btn.setAttribute('aria-describedby', 'helpBubble');
@@ -258,7 +259,7 @@
     function init() {
         Amber.attachHelp(document);
         document.addEventListener('click', (e) => {
-            const btn = e.target.closest && e.target.closest('.help-btn');
+            const btn = e.target.closest && e.target.closest('.help-btn[data-help-text]');
             if (btn) {
                 // Don't let the click reach a surrounding label, summary or row.
                 e.preventDefault();
@@ -270,19 +271,19 @@
             if (openFor && !(bubble && bubble.contains(e.target))) hide();
         }, true);
         document.addEventListener('mouseover', (e) => {
-            const btn = e.target.closest && e.target.closest('.help-btn');
+            const btn = e.target.closest && e.target.closest('.help-btn[data-help-text]');
             if (!btn || pinned) return;
             clearTimeout(hoverTimer);
             hoverTimer = setTimeout(() => show(btn, false), 120);
         });
         document.addEventListener('mouseout', (e) => {
-            const btn = e.target.closest && e.target.closest('.help-btn');
+            const btn = e.target.closest && e.target.closest('.help-btn[data-help-text]');
             if (!btn) return;
             clearTimeout(hoverTimer);
             if (!pinned && openFor === btn) hide();
         });
         document.addEventListener('focusin', (e) => {
-            if (e.target.classList && e.target.classList.contains('help-btn') && openFor !== e.target) show(e.target, false);
+            if (e.target.classList && e.target.classList.contains('help-btn') && e.target.getAttribute('data-help-text') && openFor !== e.target) show(e.target, false);
         });
         document.addEventListener('focusout', (e) => {
             if (e.target === openFor && !pinned) hide();

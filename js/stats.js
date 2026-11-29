@@ -12,8 +12,9 @@
     };
 
     Amber.moreStats = function (channelTotals, opts) {
-        const timeZone = opts.timeZone || 'Australia/Sydney';
-        const spike = opts.spikeCents || Amber.STATS_DEFAULTS.spikeCents;
+        const o = opts || {};
+        const timeZone = o.timeZone || 'Australia/Sydney';
+        const spike = o.spikeCents || Amber.STATS_DEFAULTS.spikeCents;
         const s = {
             importKwh: 0, importCost: 0,
             exportKwh: 0, exportEarn: 0,
@@ -25,13 +26,13 @@
             days: {}
         };
         Object.values(channelTotals || {}).forEach((c) => {
-            if (c.type !== 'general' && c.type !== 'feedIn') return;
+            if (c.type !== 'general' && c.type !== 'controlledLoad' && c.type !== 'feedIn') return;
             (c.usageData || []).forEach((item) => {
-                const kwh = Amber.absKwh(item.kwh);
+                const kwh = item.baseKwh != null ? item.baseKwh : Amber.absKwh(item.kwh);
                 const perKwh = parseFloat(item.perKwh) || 0;
                 const date = Amber.usageDateStr(item);
                 const day = s.days[date] || (s.days[date] = { imp: 0, exp: 0 });
-                if (c.type === 'general') {
+                if (c.type === 'general' || c.type === 'controlledLoad') {
                     s.importKwh += kwh;
                     s.importCost += perKwh * kwh / 100;
                     day.imp += kwh;
@@ -41,13 +42,17 @@
                     const parts = Amber.getClockParts(nem, { clock: 'local', timeZone });
                     if (parts.hours >= 16 && parts.hours < 21) s.eveningImportKwh += kwh;
                 } else {
-                    // Amber feed-in perKwh is negative when you are paid.
-                    const earn = -perKwh;
+                    // Amber feed-in perKwh is negative when you are paid. Use settled item cost
+                    // so two-way export tariffs (e.g. Ausgrid EA029) aren't understated or miscounted as negative.
+                    const earnDollars = (c.amberFeedInSettlement && typeof Amber.settledFeedInItemCost === 'function')
+                        ? -Amber.settledFeedInItemCost(c, item)
+                        : (-perKwh * kwh / 100);
+                    const earn = kwh > 0 ? (earnDollars / kwh) * 100 : -perKwh;
                     s.exportKwh += kwh;
-                    s.exportEarn += earn * kwh / 100;
+                    s.exportEarn += earnDollars;
                     day.exp += kwh;
-                    if (earn >= spike) { s.spikeExportKwh += kwh; s.spikeExportEarn += earn * kwh / 100; }
-                    if (earn < 0) { s.negExportKwh += kwh; s.negExportCost += -earn * kwh / 100; }
+                    if (earn >= spike) { s.spikeExportKwh += kwh; s.spikeExportEarn += earnDollars; }
+                    if (earn < 0) { s.negExportKwh += kwh; s.negExportCost += -earnDollars; }
                 }
             });
         });

@@ -207,8 +207,10 @@
 
     function updateDayNavButtons() {
         const selector = $('daySelector');
-        $('prevDayBtn').disabled = selector.selectedIndex <= 0;
-        $('nextDayBtn').disabled = selector.selectedIndex >= selector.options.length - 1;
+        // Options are newest-first so index 0 is the most recent day (selected by default):
+        // "<" (previous/older day) steps down the list; ">" (next/newer day) steps up toward index 0.
+        $('prevDayBtn').disabled = selector.selectedIndex < 0 || selector.selectedIndex >= selector.options.length - 1;
+        $('nextDayBtn').disabled = selector.selectedIndex <= 0;
     }
 
     function setupDaySelector(startDateStr, endDateStr) {
@@ -232,14 +234,14 @@
             updateDayNavButtons();
         };
         $('prevDayBtn').onclick = () => {
-            if (selector.selectedIndex > 0) {
-                selector.selectedIndex--;
+            if (selector.selectedIndex < selector.options.length - 1) {
+                selector.selectedIndex++;
                 selector.dispatchEvent(new Event('change'));
             }
         };
         $('nextDayBtn').onclick = () => {
-            if (selector.selectedIndex < selector.options.length - 1) {
-                selector.selectedIndex++;
+            if (selector.selectedIndex > 0) {
+                selector.selectedIndex--;
                 selector.dispatchEvent(new Event('change'));
             }
         };
@@ -273,7 +275,10 @@
         return 'Power bought';
     }
 
+    let displayRun = 0;
+
     async function displayResults(channelTotals, startDateStr, endDateStr, numDays, demandTariffInfo, otherDemandTariffInfo, skipGraphs) {
+        const run = ++displayRun;
         const planName = $('planName').value.trim() || 'your plan';
         const period = `(${app.fmtDate(startDateStr)} to ${app.fmtDate(endDateStr)})`;
         const rates = app.readAmberRates();
@@ -323,13 +328,17 @@
             if (c.totalKWh === 0 && c.totalAmberCost === 0 && c.totalOtherCost === 0) return;
             const isFeedIn = c.type === 'feedIn';
             const rows = Amber.channelPeriodBreakdown(c, comparePlan, app.currentStateCode(), channelTotals);
-            const periodRows = rows.length ? rows : [{
-                period: c.type === 'feedIn' ? 'feedIn' : (c.type === 'controlledLoad' ? 'controlledLoad' : 'anytime'),
-                label: c.type === 'feedIn' ? 'Feed-in' : (c.type === 'controlledLoad' ? 'Controlled load' : 'Anytime'),
-                kwh: c.totalKWh || 0,
-                amberCost: c.totalAmberCost || 0,
-                otherCost: c.totalOtherCost || 0
-            }];
+            const energyAmber = (c.totalAmberCost || 0) - (c.amberExportCharge || 0);
+            // If general import is 0 kWh and totalAmberCost only holds the EA029 export charge,
+            // don't emit a fallback energy row that would double-count c.amberExportCharge below.
+            const periodRows = rows.length ? rows
+                : ((c.totalKWh === 0 && c.amberExportCharge && Math.abs(energyAmber) < 1e-9 && (c.totalOtherCost || 0) === 0) ? [] : [{
+                    period: c.type === 'feedIn' ? 'feedIn' : (c.type === 'controlledLoad' ? 'controlledLoad' : 'anytime'),
+                    label: c.type === 'feedIn' ? 'Feed-in' : (c.type === 'controlledLoad' ? 'Controlled load' : 'Anytime'),
+                    kwh: c.totalKWh || 0,
+                    amberCost: energyAmber,
+                    otherCost: c.totalOtherCost || 0
+                }]);
             const channelLabel = `${channelName(c)} <span class="font-normal text-xs text-gray-400">${Amber.escapeHTML(c.identifier)}</span>`;
             let channelKwh = 0;
             let channelAmber = 0;
@@ -377,26 +386,34 @@
             const adjustedDemandCost = Amber.adjustForGst(demandTariffInfo.cost || 0, app.gstInclusive(), false);
             adjustedAmberTotal += adjustedDemandCost;
             const maxDemandKw = ((demandTariffInfo.maxDemandKwh || 0) * 2).toFixed(2);
-            const maxDemandDateTimeObj = new Date(demandTariffInfo.maxDemandTime + '+10:00');
-            const maxDemandDateTime = Number.isNaN(maxDemandDateTimeObj.getTime())
-                ? demandTariffInfo.maxDemandTime
-                : maxDemandDateTimeObj.toLocaleString('en-AU', { dateStyle: 'short', timeStyle: 'short' });
-            const monthOfMaxDemand = maxDemandDateTimeObj.getMonth();
-            const yearOfMaxDemand = maxDemandDateTimeObj.getFullYear();
-            const daysInMonth = new Date(yearOfMaxDemand, monthOfMaxDemand + 1, 0).getDate();
-            const monthKey = `${yearOfMaxDemand}-${String(monthOfMaxDemand + 1).padStart(2, '0')}`;
-            const projectedMonthlyCost = (demandTariffInfo.maxDemandKwh * 2) * (Amber.demandCentsFor(rates, monthKey) / 100) * daysInMonth;
-            projectedMonthlyCostData = {
-                cost: Amber.adjustForGst(projectedMonthlyCost, app.gstInclusive(), false),
-                month: maxDemandDateTimeObj.toLocaleString('default', { month: 'long' })
-            };
+            const siteTz = currentTimeZone();
+            const rawMaxTime = String(demandTariffInfo.maxDemandTime || '');
+            const maxIso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(rawMaxTime) ? `${rawMaxTime}:00+10:00` : `${rawMaxTime}+10:00`;
+            const maxDemandDateTimeObj = new Date(maxIso);
+            const validPeak = !Number.isNaN(maxDemandDateTimeObj.getTime());
+            const maxDemandDateTime = validPeak
+                ? maxDemandDateTimeObj.toLocaleString('en-AU', { dateStyle: 'short', timeStyle: 'short', timeZone: siteTz })
+                : rawMaxTime;
+            if (validPeak) {
+                const peakParts = Amber.getClockParts(maxIso, { clock: 'local', timeZone: siteTz });
+                const yearOfMaxDemand = peakParts.year;
+                const monthOfMaxDemand = peakParts.month;
+                const daysInMonth = new Date(yearOfMaxDemand, monthOfMaxDemand, 0).getDate();
+                const monthKey = `${yearOfMaxDemand}-${String(monthOfMaxDemand).padStart(2, '0')}`;
+                const projectedMonthlyCost = (demandTariffInfo.maxDemandKwh * 2) * (Amber.demandCentsFor(rates, monthKey) / 100) * daysInMonth;
+                projectedMonthlyCostData = {
+                    cost: Amber.adjustForGst(projectedMonthlyCost, app.gstInclusive(), false),
+                    month: new Date(Date.UTC(yearOfMaxDemand, monthOfMaxDemand - 1, 15)).toLocaleString('en-AU', { month: 'long', timeZone: 'UTC' })
+                };
+            }
+            const safeMaxTime = Amber.escapeHTML(maxDemandDateTime);
             tableHTML += line({
                 row: 'font-semibold border-t', tone: 'text-gray-900',
                 what: '<span id="amber-demand-tooltip-trigger" class="border-b border-dotted border-gray-500">Amber demand charge</span><span data-help="rowDemand" data-help-label="Amber demand charge"></span>',
                 kwh: `<div class="text-xs font-normal text-gray-500">Busiest: ${maxDemandKw} kW</div>
-                    <div class="text-xs text-blue-600 font-normal">on ${maxDemandDateTime}</div>
+                    <div class="text-xs text-blue-600 font-normal">on ${safeMaxTime}</div>
                     <div class="font-normal text-gray-500">${demandMonthsHtml(demandTariffInfo.months) || `<div class="text-xs">× ${demandTariffInfo.demandDays} days</div>`}</div>`,
-                sub: `Busiest: ${maxDemandKw} kW on ${maxDemandDateTime}`,
+                sub: `Busiest: ${maxDemandKw} kW on ${safeMaxTime}`,
                 amber: money(adjustedDemandCost)
             });
         }
@@ -513,14 +530,19 @@
         $('resultsSection').classList.remove('hidden');
         $('calendarSection').classList.remove('hidden');
 
-        if (!skipGraphs) await Amber.sleep(0);
+        if (!skipGraphs) {
+            await Amber.sleep(0);
+            if (run !== displayRun) return;
+        }
         renderAllPlansTable(channelTotals, adjustedAmberTotal, startDateStr, endDateStr, numDays);
         updatePlanSavings();
 
         if (!skipGraphs) {
             await Amber.sleep(0);
+            if (run !== displayRun) return;
             const avgContainer = $('averageGraphContainer');
             avgContainer.classList.remove('hidden');
+            $('resetAverageZoomBtn').classList.add('hidden');
             if (state.usageChart) { state.usageChart.destroy(); state.usageChart = null; }
             try {
                 state.usageChart = Amber.displayAverageGraph($('usagePriceChart').getContext('2d'), channelTotals, {
@@ -552,6 +574,7 @@
             planName,
             otherDailyCents: parseFloat($('dailyConnectionRate').value) || 0,
             amberRates: rates,
+            gstInclusive: app.gstInclusive(),
             onDaySelect: selectCalendarDay
         });
 
@@ -709,9 +732,13 @@
 
     /** Take the results off every tab (before a new Compare, or when the readings are cleared). */
     function hideResults() {
+        ++displayRun;
+        if (Amber.hideTooltip) Amber.hideTooltip();
+        app.cancelBatteryShift();
         ['resultsSection', 'calendarSection', 'averageGraphContainer', 'dailyGraphSection', 'allPlansSection',
-            'batteryShiftSection', 'freePowerEmpty', 'moreStatsSection'].forEach((id) => $(id).classList.add('hidden'));
+            'monthlySection', 'batteryShiftSection', 'freePowerEmpty', 'moreStatsSection'].forEach((id) => $(id).classList.add('hidden'));
         $('downloadCsvButton').disabled = true;
+        $('resetAverageZoomBtn').classList.add('hidden');
         $('results-table-container').innerHTML = '';
         destroyCharts();
     }

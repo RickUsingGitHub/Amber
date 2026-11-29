@@ -46,8 +46,14 @@
         '024': { start: '17:00', end: '21:00' },
         '025': { start: '17:00', end: '20:00' },
         '026': { start: '17:00', end: '20:00' },
-        // TasNetworks residential demand (Tariff 87): 7am–10am and 4pm–9pm weekdays.
-        TAS87: { start: '16:00', end: '21:00', days: WEEKDAYS }
+        // TasNetworks residential demand (Tariff 87): 7am–10am and 4pm–9pm weekdays, AEST year-round.
+        TAS87: {
+            clock: 'nem',
+            windows: [
+                { start: '07:00', end: '10:00', days: WEEKDAYS },
+                { start: '16:00', end: '21:00', days: WEEKDAYS }
+            ]
+        }
     };
 
     function demandWindowFor(tariff) {
@@ -99,7 +105,8 @@
         const iCost = col('cost');
         const iStart = col('start time');
         const iEnd = col('end time');
-        out.backup = col('amber compare csv version') >= 0;
+        const iVersion = col('amber compare csv version');
+        out.backup = iVersion >= 0;
         const iDuration = col('duration');
         const iQuality = col('quality');
         const iRenewables = col('renewables');
@@ -121,52 +128,60 @@
             if (line.charCodeAt(line.length - 1) === 13) line = line.substring(0, line.length - 1);
             if (!line) continue;
             const f = splitCsvLine(line);
-            const nem = f[iNem];
-            const date = f[iDay];
-            const id = f[iId];
+            const nemRaw = String(f[iNem] || '').trim();
+            const nemMatch = nemRaw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?/);
+            const date = String(f[iDay] || '').trim();
+            const id = String(f[iId] || '').trim();
             const type = CHANNEL_TYPES[String(f[iType] || '').trim().toLowerCase()];
-            const kwh = parseFloat(f[iUsage]);
+            const rawKwh = parseFloat(f[iUsage]);
             const perKwh = parseFloat(f[iPrice]);
-            if (!nem || !/^\d{4}-\d{2}-\d{2}$/.test(date || '') || !id || !type || !Number.isFinite(kwh) || !Number.isFinite(perKwh)) {
+            if (!nemMatch || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !id || !type || !Number.isFinite(rawKwh) || !Number.isFinite(perKwh)) {
                 skipped += 1;
                 continue;
             }
-            const key = id + '|' + nem;
+            const kwh = Math.abs(rawKwh);
+            const nemIso = `${nemMatch[1]}T${nemMatch[2]}:${nemMatch[3] || '00'}+10:00`;
+            const key = id + '|' + nemIso;
             if (seen.has(key)) { duplicates += 1; continue; }
             seen.add(key);
             let duration = out.backup ? Number(f[iDuration]) : null;
-            if (out.backup && (![5, 15, 30, 60].includes(duration) || f[col('amber compare csv version')] !== '1')) { skipped += 1; continue; }
+            if (out.backup && (![5, 15, 30, 60].includes(duration) || String(f[iVersion] || '').trim() !== '1')) { skipped += 1; continue; }
             let localMonth = null;
             let localTime = null;
             let localDay = null;
             if (iStart >= 0 && f[iStart]) {
-                const s = f[iStart];
-                localMonth = parseInt(s.substring(5, 7), 10);
-                localTime = parseInt(s.substring(11, 13), 10) * 100 + parseInt(s.substring(14, 16), 10);
-                localDay = new Date(Date.UTC(+s.substring(0, 4), localMonth - 1, +s.substring(8, 10))).getUTCDay();
-                if (iEnd >= 0 && f[iEnd]) {
-                    // Start is 1 s after the previous end; DST changes make some local spans odd.
-                    const d = Math.round(wallMinutes(f[iEnd]) - wallMinutes(s) + 1 / 60);
-                    if (d >= 1 && d <= 60) duration = d;
+                const s = String(f[iStart]).trim();
+                const sm = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+                if (sm) {
+                    localMonth = parseInt(sm[2], 10);
+                    localTime = parseInt(sm[4], 10) * 100 + parseInt(sm[5], 10);
+                    localDay = new Date(Date.UTC(parseInt(sm[1], 10), localMonth - 1, parseInt(sm[3], 10))).getUTCDay();
+                    if (iEnd >= 0 && f[iEnd]) {
+                        // Start is 1 s after the previous end; DST changes make some local spans odd.
+                        const d = Math.round(wallMinutes(String(f[iEnd]).trim()) - wallMinutes(s) + 1 / 60);
+                        if ([5, 15, 30, 60].includes(d)) duration = d;
+                    }
                 }
             }
             if (duration) durations[duration] = (durations[duration] || 0) + 1;
             const channel = out.channels[id] || (out.channels[id] = { identifier: id, type, rows: 0, kwh: 0 });
             channel.rows += 1;
             channel.kwh += kwh;
+            const parsedCost = iCost >= 0 ? parseFloat(f[iCost]) : NaN;
+            const renewStr = iRenewables >= 0 ? String(f[iRenewables] || '').trim() : '';
             const row = {
-                nemTime: nem.replace(' ', 'T').substring(0, 19) + '+10:00',
+                nemTime: nemIso,
                 date,
                 duration,
                 kwh,
                 perKwh,
-                cost: iCost >= 0 ? parseFloat(f[iCost]) : kwh * perKwh,
+                cost: Number.isFinite(parsedCost) ? parsedCost : kwh * perKwh,
                 channelIdentifier: id,
                 channelType: type,
                 backup: out.backup,
-                quality: out.backup ? f[iQuality] || 'billable' : 'billable',
-                renewables: out.backup && f[iRenewables] !== '' && Number.isFinite(Number(f[iRenewables])) ? Number(f[iRenewables]) : null,
-                demandWindow: out.backup ? f[iDemand] === 'true' : null,
+                quality: out.backup ? (String(f[iQuality] || '').trim() || 'billable') : 'billable',
+                renewables: out.backup && renewStr !== '' && Number.isFinite(Number(renewStr)) ? Number(renewStr) : null,
+                demandWindow: out.backup ? String(f[iDemand] || '').trim().toLowerCase() === 'true' : null,
                 localMonth,
                 localTime,
                 localDay
@@ -201,13 +216,23 @@
         const map = {};
         const notes = [];
         const site = siteChannels || [];
+        const claimed = new Set();
+        // Exact identifier + type matches first so fallback mapping can't collide onto an active channel.
         Object.keys(csvChannels).forEach((id) => {
             const c = csvChannels[id];
             const exact = site.find((s) => s.identifier === id && s.type === c.type);
-            if (exact) { map[id] = exact.identifier; return; }
-            const sameType = site.filter((s) => s.type === c.type);
+            if (exact) {
+                map[id] = exact.identifier;
+                if (c.kwh > 0) claimed.add(exact.identifier);
+            }
+        });
+        Object.keys(csvChannels).forEach((id) => {
+            if (map[id] !== undefined) return;
+            const c = csvChannels[id];
+            const sameType = site.filter((s) => s.type === c.type && !claimed.has(s.identifier));
             if (sameType.length === 1) {
                 map[id] = sameType[0].identifier;
+                if (c.kwh > 0) claimed.add(sameType[0].identifier);
                 notes.push(`${id} (${c.type}) imported as ${sameType[0].identifier}.`);
                 return;
             }
@@ -265,18 +290,33 @@
         if (!rule) return '';
         const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
         const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-        const days = !rule.days || rule.days.length === 7 ? 'every day'
-            : (rule.days.join() === '1,2,3,4,5' ? 'weekdays' : rule.days.map((d) => DAY[d]).join(', '));
-        const months = rule.months && rule.months.length < 12
-            ? ` in ${rule.months.slice().sort((a, b) => a - b).map((m) => MON[m - 1]).join(', ')}` : ', all year';
-        return `${rule.start}–${rule.end} local time, ${days}${months}`;
+        const wins = rule.windows && rule.windows.length ? rule.windows : [rule];
+        const first = wins[0];
+        const rangeText = wins.map((w) => `${w.start}–${w.end}`).join(' & ');
+        const clockText = rule.clock === 'nem' ? 'AEST' : 'local time';
+        const dList = first.days || rule.days;
+        const mList = first.months || rule.months;
+        const days = !dList || dList.length === 7 ? 'every day'
+            : (dList.join() === '1,2,3,4,5' ? 'weekdays' : dList.map((d) => DAY[d]).join(', '));
+        const months = mList && mList.length < 12
+            ? ` in ${mList.slice().sort((a, b) => a - b).map((m) => MON[m - 1]).join(', ')}` : ', all year';
+        return `${rangeText} ${clockText}, ${days}${months}`;
     };
 
     const DEMAND_FLAG = Object.freeze({ demandWindow: true });
 
-    /** Local month, HHMM and weekday of a row's interval (from Start Time, else from NEM time). */
-    function rowLocal(row, timeZone) {
-        if (row.localTime != null && row.localDay != null) return row;
+    /** Local (or NEM) month, HHMM and weekday of a row's interval (from Start Time, else from NEM time). */
+    function rowLocal(row, timeZone, clock) {
+        if (clock === 'nem') {
+            if (!row._nemLocal) {
+                const parts = Amber.clockPartsForItem({ nemTime: row.nemTime, duration: row.duration }, { clock: 'nem' }, null);
+                const mins = parts.hours * 60 + parts.minutes;
+                const start = Math.floor(mins / (row.duration || 30)) * (row.duration || 30);
+                row._nemLocal = { localMonth: parts.month, localTime: Math.floor(start / 60) * 100 + start % 60, localDay: parts.weekday };
+            }
+            return row._nemLocal;
+        }
+        if (Number.isFinite(row.localTime) && Number.isFinite(row.localDay) && Number.isFinite(row.localMonth)) return row;
         if (!row._local) {
             const parts = Amber.clockPartsForItem({ nemTime: row.nemTime, duration: row.duration }, { timeZone: timeZone || 'Australia/Sydney' }, null);
             // NEM time is the interval end; parts are 1 s before it, so round down to the interval start.
@@ -284,17 +324,25 @@
             const start = Math.floor(mins / (row.duration || 30)) * (row.duration || 30);
             row._local = { localMonth: parts.month, localTime: Math.floor(start / 60) * 100 + start % 60, localDay: parts.weekday };
         }
-        return row.localTime != null ? Object.assign({}, row._local, { localTime: row.localTime, localMonth: row.localMonth }) : row._local;
+        return Number.isFinite(row.localTime) && Number.isFinite(row.localMonth)
+            ? Object.assign({}, row._local, { localTime: row.localTime, localMonth: row.localMonth })
+            : row._local;
     }
 
     function inDemandWindow(rule, row) {
         if (!rule || row.channelType !== 'general') return false;
-        const local = rowLocal(row, rule.timeZone);
-        if (rule.months && rule.months.indexOf(local.localMonth) === -1) return false;
-        if (rule.days && rule.days.indexOf(local.localDay) === -1) return false;
-        const s = parseInt(rule.start.replace(':', ''), 10);
-        const e = parseInt(rule.end.replace(':', ''), 10);
-        return local.localTime >= s && local.localTime < e;
+        const local = rowLocal(row, rule.timeZone, rule.clock);
+        const wins = rule.windows && rule.windows.length ? rule.windows : [rule];
+        return wins.some((w) => {
+            const months = w.months || rule.months;
+            const days = w.days || rule.days;
+            if (months && months.indexOf(local.localMonth) === -1) return false;
+            if (days && days.indexOf(local.localDay) === -1) return false;
+            const s = parseInt(w.start.replace(':', ''), 10);
+            const rawE = parseInt(w.end.replace(':', ''), 10);
+            const e = rawE === 2359 ? 2400 : rawE;
+            return s > e ? (local.localTime >= s || local.localTime < e) : (local.localTime >= s && local.localTime < e);
+        });
     }
 
     /**

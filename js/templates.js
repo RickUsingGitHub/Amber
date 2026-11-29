@@ -321,10 +321,7 @@
                     peak: { rate: 42.13, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
                     shoulder: {
                         rate: 22.30,
-                        windows: [
-                            { start: '00:00', end: '11:00', days: ALL_DAYS },
-                            { start: '21:00', end: '24:00', days: ALL_DAYS }
-                        ]
+                        windows: [{ start: '21:00', end: '11:00', days: ALL_DAYS }]
                     },
                     offpeak: { rate: 6.15 }
                 },
@@ -342,7 +339,7 @@
                         rate: 58.84,
                         windows: [
                             { start: '06:00', end: '10:00', days: ALL_DAYS },
-                            { start: '16:00', end: '24:00', days: ALL_DAYS }
+                            { start: '16:00', end: '00:00', days: ALL_DAYS }
                         ]
                     },
                     shoulder: { rate: 19.66, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
@@ -361,7 +358,7 @@
                         rate: 56.22,
                         windows: [
                             { start: '06:00', end: '10:00', days: ALL_DAYS },
-                            { start: '16:00', end: '24:00', days: ALL_DAYS }
+                            { start: '16:00', end: '00:00', days: ALL_DAYS }
                         ]
                     },
                     shoulder: { rate: 17.04, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
@@ -380,7 +377,7 @@
                         rate: 51.11,
                         windows: [
                             { start: '06:00', end: '10:00', days: ALL_DAYS },
-                            { start: '16:00', end: '24:00', days: ALL_DAYS }
+                            { start: '16:00', end: '00:00', days: ALL_DAYS }
                         ]
                     },
                     shoulder: { rate: 15.49, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
@@ -399,7 +396,7 @@
                         rate: 48.55,
                         windows: [
                             { start: '06:00', end: '10:00', days: ALL_DAYS },
-                            { start: '16:00', end: '24:00', days: ALL_DAYS }
+                            { start: '16:00', end: '00:00', days: ALL_DAYS }
                         ]
                     },
                     shoulder: { rate: 14.72, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
@@ -600,15 +597,16 @@
         if (!m) return '00:00';
         const hh = parseInt(m[1], 10);
         const mm = parseInt(m[2], 10);
-        if (hh === 23 && mm === 59) return '24:00';
+        if ((hh === 23 && mm === 59) || (hh === 24 && mm === 0)) return '23:59';
         return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
     }
 
-    function cdrCents(amount, withGst) {
+    function cdrCents(amount, withGst, dollarsOnly) {
         const v = parseFloat(amount);
         if (!Number.isFinite(v)) return 0;
-        // CDR unitPrice / dailySupplyCharge are in dollars ($/kWh or $/day) when < 5, or already cents when larger.
-        const cents = Math.abs(v) < 5 ? v * 100 : v;
+        // CDR unitPrice / dailySupplyCharge are in dollars ($/kWh or $/day) when < 5, or already cents when larger;
+        // demandCharges in AER CDR are always in dollars (e.g. $7.00-$15.00/kW/month), so dollarsOnly skips the < 5 guess.
+        const cents = (dollarsOnly || Math.abs(v) < 5) ? v * 100 : v;
         return Math.round(cents * (withGst ? 1.1 : 1) * 10000) / 10000;
     }
 
@@ -656,7 +654,7 @@
         const distList = (inner.geography && Array.isArray(inner.geography.distributors) && inner.geography.distributors)
             || (data.geography && Array.isArray(data.geography.distributors) && data.geography.distributors) || [];
         const dist = distList[0] ? String(distList[0]).trim() : '';
-        const netInfo = dist ? Amber.networkInfo(dist) : null;
+        const netInfo = dist && typeof Amber.networkInfo === 'function' ? Amber.networkInfo(dist) : null;
         let state = netInfo ? netInfo.state : null;
         if (!state) {
             const states = (inner.geography && inner.geography.states) || (data.geography && data.geography.states) || [];
@@ -683,21 +681,38 @@
         let feedIn = 0;
         const feedInWindows = [];
         const fitArr = Array.isArray(contract.solarFeedInTariff) ? contract.solarFeedInTariff : [];
-        fitArr.forEach((fit) => {
-            const payer = fit.singleTariff || fit.timeVaryingTariffs || fit;
+        const retailerFits = fitArr.filter((fit) => String((fit && fit.payerType) || '').toUpperCase() === 'RETAILER');
+        const activeFits = retailerFits.length ? retailerFits : fitArr;
+        const addVaryingFit = (band) => {
+            if (!band || typeof band !== 'object') return;
+            const rawRate = (Array.isArray(band.rates) && band.rates[0] && band.rates[0].unitPrice != null)
+                ? band.rates[0].unitPrice : (band.amount != null ? band.amount : 0);
+            const r = cdrCents(rawRate, false);
+            const tvs = Array.isArray(band.timeVariations) ? band.timeVariations : [];
+            if (!tvs.length) {
+                feedIn = r;
+                return;
+            }
+            tvs.forEach((tv) => {
+                if (tv && tv.startTime && tv.endTime) {
+                    feedInWindows.push({ start: cdrTime(tv.startTime), end: cdrTime(tv.endTime), days: cdrDays(tv.days), rate: r });
+                } else {
+                    feedIn = r;
+                }
+            });
+        };
+        activeFits.forEach((fit) => {
+            if (!fit || typeof fit !== 'object') return;
             if (fit.singleTariff && Array.isArray(fit.singleTariff.rates) && fit.singleTariff.rates[0]) {
                 feedIn = cdrCents(fit.singleTariff.rates[0].unitPrice, false);
             } else if (fit.singleTariff && fit.singleTariff.amount != null) {
                 feedIn = cdrCents(fit.singleTariff.amount, false);
-            } else if (payer && Array.isArray(payer.timeVariations) && payer.timeVariations.length) {
-                const r = cdrCents((Array.isArray(payer.rates) && payer.rates[0] && payer.rates[0].unitPrice) || payer.amount || 0, false);
-                payer.timeVariations.forEach((tv) => {
-                    if (tv.startTime && tv.endTime) {
-                        feedInWindows.push({ start: cdrTime(tv.startTime), end: cdrTime(tv.endTime), days: cdrDays(tv.days), rate: r });
-                    } else {
-                        feedIn = r;
-                    }
-                });
+            } else if (Array.isArray(fit.timeVaryingTariffs)) {
+                fit.timeVaryingTariffs.forEach(addVaryingFit);
+            } else if (fit.timeVaryingTariffs && typeof fit.timeVaryingTariffs === 'object') {
+                addVaryingFit(fit.timeVaryingTariffs);
+            } else if (Array.isArray(fit.timeVariations) && fit.timeVariations.length) {
+                addVaryingFit(fit);
             }
         });
 
@@ -705,7 +720,7 @@
         const demArr = (Array.isArray(p0.demandCharges) && p0.demandCharges) || (Array.isArray(contract.demandCharges) && contract.demandCharges) || [];
         if (demArr.length) {
             const d0 = demArr[0];
-            let dRate = cdrCents(d0.amount != null ? d0.amount : d0.unitPrice, true);
+            let dRate = cdrCents(d0.amount != null ? d0.amount : d0.unitPrice, true, true);
             if (String(d0.measureUnit || '').toUpperCase() === 'MONTH' || String(d0.chargePeriod || '').toUpperCase() === 'MONTH') {
                 dRate = Math.round((dRate / 30.4375) * 10000) / 10000;
             }
@@ -741,6 +756,7 @@
             shoulder: { rate: 0, windows: [] },
             offpeak: { rate: 0 }
         };
+        const offpeakBands = [];
         touRates.forEach((tr) => {
             const type = String(tr.type || '').toUpperCase();
             const rate = cdrCents(Array.isArray(tr.rates) && tr.rates[0] ? tr.rates[0].unitPrice : tr.unitPrice, true);
@@ -761,11 +777,7 @@
                 tou.shoulder.rate = rate;
                 tou.shoulder.windows.push(...wins);
             } else if (type === 'OFF_PEAK' || type === 'OFFPEAK') {
-                if (tou.offpeak.rate > 0 && rate < tou.offpeak.rate && wins.length) {
-                    tou.superOffpeak = { rate, windows: wins };
-                } else {
-                    tou.offpeak.rate = rate;
-                }
+                offpeakBands.push({ rate, wins });
             } else if (wins.length) {
                 if (!tou.shoulder.rate) {
                     tou.shoulder.rate = rate;
@@ -773,6 +785,19 @@
                 }
             }
         });
+        if (offpeakBands.length) {
+            // Base off-peak is the unwindowed band (if any), else the highest-rate off-peak band;
+            // any cheaper windowed off-peak band becomes superOffpeak regardless of JSON order.
+            const base = offpeakBands.find((b) => !b.wins.length)
+                || offpeakBands.reduce((a, b) => (b.rate > a.rate ? b : a));
+            tou.offpeak.rate = base.rate;
+            const cheaper = offpeakBands
+                .filter((b) => b !== base && b.wins.length && b.rate < base.rate)
+                .sort((a, b) => a.rate - b.rate);
+            if (cheaper.length) {
+                tou.superOffpeak = { rate: cheaper[0].rate, windows: cheaper[0].wins.slice() };
+            }
+        }
         if (!tou.shoulder.windows.length && !tou.shoulder.rate) delete tou.shoulder;
         const suffix = dist ? `(${dist}, TOU)` : '(TOU)';
         const name = [brand, display, suffix].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();

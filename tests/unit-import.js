@@ -5,6 +5,7 @@ require('../js/time.js');
 require('../js/costs.js');
 require('../js/monthly.js');
 require('../js/storage.js');
+require('../js/api.js');
 require('../js/import.js');
 const Amber = global.Amber;
 
@@ -151,8 +152,74 @@ assert(!Amber.coversWholeDay(halfHours('E1', 48).concat(halfHours('B1', 47))), '
 assert(Amber.escapeHTML('My "special" <b>plan</b> & Tom\'s') === 'My &quot;special&quot; &lt;b&gt;plan&lt;/b&gt; &amp; Tom&#39;s'
     && Amber.escapeHTML(null) === '' && Amber.escapeHTML(12) === '12', 'escapeHTML escapes quotes as well as tags');
 
-if (failed) {
-    console.error(`${failed} import test(s) failed`);
-    process.exit(1);
+// Regression tests: Excel HH:MM without seconds, negative feed-in Usage, uppercase TRUE demandWindow,
+// TAS87 morning + evening AEST demand windows, channel collision guard, storage UTF-8 & dedup, api guards.
+{
+    const excelCsv = [
+        'Start Time,End Time,NEM Time,NEM Day,Channel Type,Channel Identifier,Price,Usage,Cost,Duration,Quality,Renewables,Demand Window,Amber Compare CSV Version',
+        ' 2026-01-15 00:00 , 2026-01-15 00:30 , 2026-01-15 00:30 , 2026-01-15 , general , E1 , 20 , 0.5 , 10 , 30 , billable , 50 , TRUE , 1 ',
+        ' 2026-01-15 12:00 , 2026-01-15 12:30 , 2026-01-15 12:30 , 2026-01-15 , feedIn , B1 , -8 , -0.25 , -2 , 30 , billable , 80 , FALSE , 1 '
+    ].join('\n');
+    const ep = Amber.parseAmberUsageCsv(excelCsv);
+    assert(ep.ok && ep.rows === 2, `Excel HH:MM + trimmed fields + negative feed-in parsed (rows=${ep.rows})`);
+    const genRow = ep.byDate['2026-01-15'].find((r) => r.channelType === 'general');
+    const fiRow = ep.byDate['2026-01-15'].find((r) => r.channelType === 'feedIn');
+    assert(genRow && genRow.nemTime === '2026-01-15T00:30:00+10:00' && genRow.demandWindow === true, 'HH:MM normalized to :00 and uppercase TRUE parsed');
+    assert(fiRow && near(fiRow.kwh, 0.25), `negative feed-in usage normalized to positive kWh (${fiRow && fiRow.kwh})`);
+
+    // TAS87 has both 07:00-10:00 and 16:00-21:00 in AEST (clock: 'nem').
+    // On a January Thursday (AEDT = NEM+1), 07:00-10:00 NEM (3h = 36 slots) + 16:00-21:00 NEM (5h = 60 slots) = 96 5-min slots.
+    const tasSite = { id: 'tas1', network: 'TasNetworks', channels: [{ identifier: 'E5', type: 'general', tariff: 'TAS87' }] };
+    const tasPlan = Amber.planUsageImport(Amber.parseAmberUsageCsv([HEADER].concat(exportDay('2026-01-15', 1)).join('\n')), tasSite, {}, { timeZone: 'Australia/Hobart' });
+    const tasFlags = tasPlan.write[0].data.filter((i) => i.tariffInformation && i.tariffInformation.demandWindow);
+    assert(tasFlags.length === 96 && tasFlags[0].nemTime === '2026-01-15T07:05:00+10:00' && tasFlags[tasFlags.length - 1].nemTime === '2026-01-15T21:00:00+10:00',
+        `TAS87 flags both morning (07-10) and evening (16-21) AEST windows (got ${tasFlags.length} slots)`);
+
+    // Channel mapping must not collide two active general channels onto the same single site general channel.
+    const twoGen = {
+        E1: { type: 'general', kwh: 50, rows: 10 },
+        E2: { type: 'general', kwh: 30, rows: 10 }
+    };
+    const oneGenSite = [{ identifier: 'E9', type: 'general' }];
+    const mappedTwo = Amber.mapImportChannels(twoGen, oneGenSite);
+    assert(mappedTwo.map.E1 === 'E9' && mappedTwo.map.E2 === null,
+        `two active general channels do not collide onto E9 (${JSON.stringify(mappedTwo.map)})`);
+
+    // Storage UTF-8 obfuscate/deobfuscate, coversWholeDay dedup, cachedDayUsable keeping old whole estimated days.
+    const utf8Secret = 'psk_test_key_—_✓';
+    assert(Amber.deobfuscate(Amber.obfuscate(utf8Secret)) === utf8Secret, 'obfuscate/deobfuscate handles non-Latin-1 UTF-8');
+    const dupHalfHours = Array.from({ length: 48 }, () => ({ channelIdentifier: 'E1', nemTime: '2026-01-15T00:30:00+10:00', duration: 30, quality: 'billable', kwh: 0.1 }));
+    assert(!Amber.coversWholeDay(dupHalfHours), 'coversWholeDay rejects 48 duplicate copies of the same timestamp');
+    const oldEstDay = Array.from({ length: 48 }, (_, i) => ({
+        channelIdentifier: 'E1',
+        nemTime: `2025-01-15T${pad(Math.floor(i / 2))}:${i % 2 ? '30' : '00'}:00+10:00`,
+        duration: 30, quality: i === 0 ? 'estimated' : 'billable', kwh: 0.1
+    }));
+    assert(Amber.cachedDayUsable(oldEstDay, '2025-01-15', '2026-01-01') === true, 'cachedDayUsable keeps older whole days even with an estimated interval');
+    assert(Amber.cachedDayUsable(oldEstDay, '2026-01-10', '2026-01-01') === false, 'cachedDayUsable still refetches recent estimated days');
+
+    // API guards: isNetworkError rejects non-network TypeError; mapPool stops launching after error.
+    assert(Amber.isNetworkError(new TypeError('Failed to fetch')) === true, 'isNetworkError matches Failed to fetch');
+    assert(Amber.isNetworkError(new TypeError('Cannot read properties of undefined')) === false, 'isNetworkError ignores ordinary TypeError');
 }
-console.log('import tests passed');
+
+(async () => {
+    let started = 0;
+    let threw = false;
+    try {
+        await Amber.mapPool([1, 2, 3, 4, 5, 6], 1, async (x) => {
+            started += 1;
+            if (x === 2) throw new Error('boom');
+            return x;
+        });
+    } catch (e) {
+        threw = e.message === 'boom';
+    }
+    assert(threw && started === 2, `mapPool stops launching remaining items after rejection (started=${started})`);
+
+    if (failed) {
+        console.error(`${failed} import test(s) failed`);
+        process.exit(1);
+    }
+    console.log('import tests passed');
+})();
