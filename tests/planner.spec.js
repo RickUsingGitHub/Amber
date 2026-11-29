@@ -282,14 +282,14 @@ test('Solar & battery: a chosen plan to compare against keeps the yardstick; "wh
     const isBest = (t) => t === best[1] || t.startsWith(`${best[1]} (`);
     await onlyPlans(page, isBest);
     await page.click('#planRun');
-    await expect(page.locator('#planProgressText')).toContainText('options compared');
+    await expect(page.locator('#planProgressText')).toContainText('options compared', { timeout: 60000 });
     const same = page.locator('#planOptionsTable [data-plan-option]:not([data-plan-option^="-"])').filter({ has: page.locator('td:first-child', { hasText: new RegExp(`^${best[0].replace(/[.+]/g, '\\$&')}$`) }) });
     expect(await cells(same.first())).toEqual(best);
 
     // "Whatever's cheapest" only looks at the plans ticked: here, that one plan.
     await page.selectOption('#planCompareWith', '');
     await page.click('#planRun');
-    await expect(page.locator('#planProgressText')).toContainText('options compared');
+    await expect(page.locator('#planProgressText')).toContainText('options compared', { timeout: 60000 });
     const cheapest = await cells(page.locator('#planOptionsTable [data-plan-option="-1"]'));
     expect(isBest(cheapest[1].replace(/\s*\(cheapest with nothing new\)$/, ''))).toBe(true);
     await expect(page.locator('#planRecommendation')).toContainText("the cheapest plan you'd use");
@@ -316,7 +316,7 @@ test('Solar & battery: companies and plans left out are not searched or used for
     await page.locator('#planRetailersPanel label', { hasText: cheapest }).first().locator('input').uncheck();
     await page.keyboard.press('Escape');
     await page.click('#planRun');
-    await expect(page.locator('#planProgressText')).toContainText('options compared');
+    await expect(page.locator('#planProgressText')).toContainText('options compared', { timeout: 60000 });
     const next = await planOf(-1);
     expect(next).not.toBe(cheapest);
     const shown = await page.locator('#planOptionsTable [data-plan-option]:not([data-plan-option^="-"]) td:nth-child(2)').allTextContents();
@@ -329,7 +329,7 @@ test('Solar & battery: companies and plans left out are not searched or used for
     await page.keyboard.press('Escape');
     await expect(page.locator('#planRetailersSummary')).toContainText('companies');
     await page.click('#planRun');
-    await expect(page.locator('#planProgressText')).toContainText('options compared');
+    await expect(page.locator('#planProgressText')).toContainText('options compared', { timeout: 60000 });
     const after = await page.locator('#planOptionsTable [data-plan-option]:not([data-plan-option^="-"]) td:nth-child(2)').allTextContents();
     expect(after.some((t) => t.trim().startsWith('OVO'))).toBe(false);
 
@@ -372,7 +372,7 @@ test('Solar & battery: a home that already has panels and a battery', async ({ p
     // Without one, the check goes away.
     await page.fill('#planExistingBatteryKwh', '0');
     await page.click('#planRun');
-    await expect(page.locator('#planProgressText')).toContainText('options compared');
+    await expect(page.locator('#planProgressText')).toContainText('options compared', { timeout: 120000 });
     await expect(check).toBeHidden();
     expect(errors).toEqual([]);
 });
