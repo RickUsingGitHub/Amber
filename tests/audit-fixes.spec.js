@@ -184,6 +184,12 @@ test('Calendar updates with GST toggle and Jargon Buster decorative ? does not o
     await page.click('#glossarySection summary');
     await page.click('#glossarySection p .help-btn', { force: true });
     await expect(page.locator('#helpBubble')).toBeHidden();
+
+    // Pinning a real help bubble and switching tabs closes the bubble.
+    await page.click('#setupSection .help-btn[data-help-text]');
+    await expect(page.locator('#helpBubble')).toBeVisible();
+    await page.click('#tab-compare');
+    await expect(page.locator('#helpBubble')).toBeHidden();
 });
 
 test('Reloading with both Amber key and local NEM12 site keeps saved Amber site selected', async ({ page }) => {

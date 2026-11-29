@@ -79,7 +79,7 @@ const clockA = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 const clockB = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 assert(clockA === clockB, 'clock parts are cached on the usage item');
 assert(clockA.hours === 17, 'cached Melbourne DST hour is 17');
-assert(Amber.APP_VERSION === '1.76', 'app version is 1.76');
+assert(Amber.APP_VERSION === '1.77', 'app version is 1.77');
 {
     // The yearly price update (each 1 July: templates.js, networks.js, Amber's charges in constants.js,
     // see REVIEW.md "Yearly maintenance") is due. This fails once the prices are 13 months old.

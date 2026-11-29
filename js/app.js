@@ -20,6 +20,7 @@
 
     function selectTab(name, opts) {
         if (Amber.hideTooltip) Amber.hideTooltip();
+        if (Amber.hideHelp) Amber.hideHelp();
         const tab = TABS.indexOf(name) === -1 ? 'compare' : name;
         TABS.forEach((t) => {
             const on = t === tab;
