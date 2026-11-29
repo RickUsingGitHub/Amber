@@ -138,7 +138,7 @@ test('Explicit 0 Amber demand rate and unticked Feed-in TOU survive reload and c
     await setupAmber(page, { usageOpts: { demand: true } });
     await page.goto('/');
     await page.click('#tab-setup');
-    await page.click('#amberChargesDetails summary');
+    await page.click('#amberChargesDetails summary', { position: { x: 24, y: 10 } });
     await page.fill('#amberDemandRate', '0');
     await page.locator('#amberDemandRate').dispatchEvent('change');
     await page.click('#tab-compare');
@@ -155,7 +155,7 @@ test('Explicit 0 Amber demand rate and unticked Feed-in TOU survive reload and c
 
     await page.reload();
     await page.click('#tab-setup');
-    await page.click('#amberChargesDetails summary');
+    await page.click('#amberChargesDetails summary', { position: { x: 24, y: 10 } });
     await expect(page.locator('#amberDemandRate')).toHaveValue('0');
     await page.click('#tab-compare');
     await page.click('#ratesDetailsToggle');
@@ -217,7 +217,7 @@ test('What-If EV km updates Month-by-Month immediately', async ({ page }) => {
     await page.waitForSelector('#monthlyTable table');
     const beforeText = await page.locator('#monthlyTable').innerText();
 
-    await page.click('#compareWhatIf summary');
+    await page.click('#compareWhatIf summary', { position: { x: 24, y: 10 } });
     await page.fill('#whatIfEvKm', '12000');
     await page.locator('#whatIfEvKm').dispatchEvent('change');
     await page.waitForFunction((prev) => {
