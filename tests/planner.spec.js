@@ -110,8 +110,16 @@ test('Solar & battery: a NEM12 household gets a best setup, its year month by mo
     // With new panels it also checks middle-of-the-day feed-in halving; panels switch off at negative prices by default.
     await expect(keen).toContainText('if feed-in prices from 10am to 3pm halve');
     await expect(page.locator('#planSwitchOff')).toBeChecked();
+    await expect(page.locator('#planForesight')).toHaveValue('realistic');
     await page.locator('#planResults summary', { hasText: 'How this is worked out' }).click();
     await expect(page.locator('#planAssumptions')).toContainText('the panels switch off for the rest');
+    await expect(page.locator('#planAssumptions')).toContainText('realistic rolling 6-hour forecast');
+    // 2D sizing matrix defaults to best plan per size and can toggle to the selected plan only.
+    await expect(page.locator('#planSizingMatrix')).toContainText('best plan per size');
+    await page.click('#planSizingMatrix [data-matrix-mode="plan"]');
+    await expect(page.locator('#planSizingMatrix')).toContainText('2D sizing grid on');
+    await page.click('#planSizingMatrix [data-matrix-mode="best"]');
+    await expect(page.locator('#planSizingMatrix')).toContainText('best plan per size');
     await expect(page.locator('#planRecommendation')).toContainText(/usable that can charge and discharge at about \d+(\.\d)? kW/);
     await expect(page.locator('#planOptionsTable')).toContainText('cheapest with nothing new');
     // The money columns say what they count.

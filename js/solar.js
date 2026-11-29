@@ -149,10 +149,24 @@
      * half hour takes its share of the typical year's matching UTC hour, split by the sun's height.
      */
     Amber.solarSlotsPerKw = function (year, weather, opts) {
-        const hourly = Amber.solarHourlyPerKw(weather, opts);
+        const o = opts || {};
+        const hourly = Amber.solarHourlyPerKw(weather, o);
+        const faces = (Amber.SOLAR_ORIENTATIONS[o.orientation] || Amber.SOLAR_ORIENTATIONS.north).faces;
+        const beta = (o.tilt != null ? o.tilt : 20) * RAD;
         const out = new Float64Array(year.n);
         const start = Date.UTC(2001, 0, 1);
-        const weight = (ms) => Math.max(0, Math.cos(Amber.sunPosition(ms, weather.lat, weather.lon).zenith * RAD));
+        const weight = (ms) => {
+            const sun = Amber.sunPosition(ms, weather.lat, weather.lon);
+            if (sun.zenith >= 90) return 0;
+            const z = sun.zenith * RAD;
+            const cosZ = Math.cos(z);
+            let w = 0;
+            for (let f = 0; f < faces.length; f++) {
+                const cosAoi = cosZ * Math.cos(beta) + Math.sin(z) * Math.sin(beta) * Math.cos((sun.azimuth - faces[f]) * RAD);
+                w += Math.max(0, cosAoi) + 0.1 * cosZ;
+            }
+            return w;
+        };
         for (let d = 0; d < year.days; d++) {
             const doy = dayOfYearNoLeap(year.dates[d]);
             for (let s = 0; s < 48; s++) {

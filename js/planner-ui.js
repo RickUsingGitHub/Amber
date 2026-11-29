@@ -39,7 +39,7 @@
         'planBatteryMax', 'planOrientation', 'planTilt', 'planShading', 'planEvKm', 'planEvCharge', 'planHotWater', 'planPeople',
         'planHotWaterRun', 'planSwitchOff', 'planForesight', 'planGasHeatingMJ', 'planGasCooking', 'planGasAllGone', 'planGasCents', 'planGasSupply', 'planRankBy']).concat(COSTS.map((c) => c.id));
 
-    const ui = { site: null, year: null, busy: false, results: null, selected: null, chart: null, built: false, excluded: { companies: new Set(), plans: new Set() }, groups: null };
+    const ui = { site: null, year: null, busy: false, results: null, selected: null, matrixMode: 'best', chart: null, built: false, excluded: { companies: new Set(), plans: new Set() }, groups: null };
 
     const $ = (id) => document.getElementById(id);
     const app = () => Amber.appApi;
@@ -463,7 +463,8 @@
             unwound = Amber.plannerUnwindBattery(year, {
                 kwh: existing.kwh, kw: existing.kw, rte: (num('planRte') || 90) / 100, solarKw: existing.solarKw, pv,
                 cosZ: Amber.solarCosZenithSlots(year, weather.lat, weather.lon),
-                buyPrices: rpCard ? rpCard.imp : null, sellPrices: rpCard ? rpCard.exp : null
+                buyPrices: rpCard ? rpCard.imp : null, sellPrices: rpCard ? rpCard.exp : null,
+                timeZone
             });
             searchYear = unwound.year;
         }
@@ -483,7 +484,7 @@
             town: town ? town.name : 'your area', facing: (Amber.SOLAR_ORIENTATIONS[$('planOrientation').value] || { label: 'North' }).label,
             tilt: num('planTilt'), shading: num('planShading'), exportLimit: num('planExportLimit')
         };
-        const foresight = ($('planForesight') && $('planForesight').value) || 'optimal';
+        const foresight = ($('planForesight') && $('planForesight').value) || 'realistic';
         const t0 = Date.now();
         const res = await Amber.plannerSearchAsync({
             year: searchYear, plans, state, amberModel, solarPerKw, solarSizes, batterySizes,
@@ -498,7 +499,7 @@
             const at = p.phase === 'existing' ? 0.04 + 0.11 * p.done / p.total : p.phase === 'probe' ? 0.15 + 0.1 * p.done / p.total : 0.25 + 0.75 * p.done / p.total;
             progress(text, at);
         });
-        ui.results = analyse(res, { f, compareWith, allow: new Set(allow), solarMode, batteryMode, solarSizes, fixedBattery, loads, weather, plans, existing, unwound, setup, switchOff: $('planSwitchOff').checked, seconds: (Date.now() - t0) / 1000 });
+        ui.results = analyse(res, { f, compareWith, allow: new Set(allow), solarMode, batteryMode, solarSizes, fixedBattery, loads, weather, plans, existing, unwound, setup, switchOff: $('planSwitchOff').checked, foresight, seconds: (Date.now() - t0) / 1000 });
         ui.results.readingsPlan = readingsPlan || ui.results.free.plan;
         ui.results.check = unwound ? Amber.plannerExistingCheck(res.prep, ui.results.readingsPlan, year) : null;
         progress(`Done: ${ui.results.options.length.toLocaleString('en-AU')} options compared.`, null);
@@ -558,20 +559,21 @@
     }
 
     // How many half hours of the year this plan's feed-in price is below zero (Amber's wholesale
-    // prices), and how many of them are from 10am to 3pm. Cached per plan.
+    // prices), and how many of them are from 10am to 3pm local time. Cached per plan.
     function negativeFeedIn(planName) {
         const r = ui.results;
         r.negCache = r.negCache || {};
         if (!r.negCache[planName]) {
             const prep = r.res.prep;
             const sell = prep.pricesOf(prep.byName[planName]).sell;
+            const tz = (prep.ctx.state && Amber.STATE_TIMEZONES && Amber.STATE_TIMEZONES[prep.ctx.state]) || 'Australia/Sydney';
+            const parts = Amber.plannerSlotParts(prep.year, { clock: 'local', timeZone: tz });
             let all = 0;
             let midday = 0;
             for (let i = 0; i < sell.length; i++) {
                 if (!(sell[i] < 0)) continue;
                 all += 1;
-                const s = i % 48;
-                if (s >= 20 && s < 30) midday += 1;
+                if (parts[i].hours >= 10 && parts[i].hours < 15) midday += 1;
             }
             r.negCache[planName] = { all, midday };
         }
@@ -774,7 +776,10 @@
         const k = r.loads.kwh;
         const added = k.ev + k.hotWater + k.heating + k.cooking;
         if (added > 0) {
-            lines.push(`<p class="text-sm text-gray-600">Your planned changes add ${Math.round(added).toLocaleString('en-AU')} kWh a year to every option (car ${Math.round(k.ev)}, hot water ${Math.round(k.hotWater)}, heating ${Math.round(k.heating)}, cooking ${Math.round(k.cooking)})${r.loads.gasSaving > 0 ? `, and you'd stop paying about ${dollars(r.loads.gasSaving)} a year for gas` : ''}.</p>`);
+            const evShort = r.loads.evShortfall > 10
+                ? ` About ${Math.round(r.loads.evShortfall).toLocaleString('en-AU')} kWh/yr of car charging didn't fit in the chosen charging window at 7 kW.`
+                : '';
+            lines.push(`<p class="text-sm text-gray-600">Your planned changes add ${Math.round(added).toLocaleString('en-AU')} kWh a year to every option (car ${Math.round(k.ev)}, hot water ${Math.round(k.hotWater)}, heating ${Math.round(k.heating)}, cooking ${Math.round(k.cooking)})${r.loads.gasSaving > 0 ? `, and you'd stop paying about ${dollars(r.loads.gasSaving)} a year for gas` : ''}.${evShort}</p>`);
         }
         const kit = hardware ? best : ranked().filter((x) => x.solarKw > 0 || x.batteryKwh > 0).sort((a, b) => b.fin.npv - a.fin.npv)[0];
         const keen = kit ? keenHtml(kit, hardware ? 'How keen to be' : 'New panels or a battery') : '';
@@ -877,26 +882,45 @@
         const current = ui.selected || list[0];
         if (!current) { box.classList.add('hidden'); return; }
         const planName = current.plan;
-        const planOpts = r.options.filter((x) => x.plan === planName);
-        const sSizes = Array.from(new Set(planOpts.map((x) => x.solarKw))).sort((a, b) => a - b);
-        const bSizes = Array.from(new Set(planOpts.map((x) => x.batteryKwh))).sort((a, b) => a - b);
+        const sSizes = Array.from(new Set(r.options.map((x) => x.solarKw))).sort((a, b) => a - b);
+        const bSizes = Array.from(new Set(r.options.map((x) => x.batteryKwh))).sort((a, b) => a - b);
         if (sSizes.length < 2 || bSizes.length < 2) {
             box.classList.add('hidden');
             box.innerHTML = '';
             return;
         }
         box.classList.remove('hidden');
-        let bestNpv = -Infinity;
-        let minNpv = Infinity;
-        planOpts.forEach((x) => {
-            if (x.fin && Number.isFinite(x.fin.npv)) {
-                if (x.fin.npv > bestNpv) bestNpv = x.fin.npv;
-                if (x.fin.npv < minNpv) minNpv = x.fin.npv;
+        const multiPlan = new Set(r.options.map((x) => x.plan)).size > 1;
+        const showBest = multiPlan && ui.matrixMode !== 'plan';
+        const pool = showBest ? r.options : r.options.filter((x) => x.plan === planName);
+        const cellMap = new Map();
+        pool.forEach((x) => {
+            if (!x.fin || !Number.isFinite(x.fin.npv)) return;
+            const key = `${x.solarKw}|${x.batteryKwh}`;
+            const prev = cellMap.get(key);
+            if (!prev || x.fin.npv > prev.fin.npv || (Math.abs(x.fin.npv - prev.fin.npv) < 0.01 && x.bill < prev.bill)) {
+                cellMap.set(key, x);
             }
         });
-        const at = (s, b) => planOpts.find((x) => x.solarKw === s && x.batteryKwh === b);
-        let html = `<h4 class="text-sm font-semibold text-gray-800 mb-1" data-help="planMatrix" data-help-label="2D sizing grid">2D sizing grid on ${esc(label(planName))}</h4>`
-            + `<p class="text-xs text-gray-600 mb-2">Worth in today's money (${r.f.years} yrs) and payback across every solar and battery size tried on this plan. Tap any cell to inspect it below.</p>`
+        const at = (s, b) => cellMap.get(`${s}|${b}`) || null;
+        let bestNpv = -Infinity;
+        cellMap.forEach((x) => { if (x.fin.npv > bestNpv) bestNpv = x.fin.npv; });
+        const heading = showBest ? '2D sizing grid (best plan per size)' : `2D sizing grid on ${esc(label(planName))}`;
+        const subtitle = showBest
+            ? `Worth in today's money (${r.f.years} yrs), payback and winning plan across every solar and battery size tried. Tap any cell to inspect it below.`
+            : `Worth in today's money (${r.f.years} yrs) and payback across every solar and battery size tried on ${esc(label(planName))}. Tap any cell to inspect it below.`;
+        const btnCls = (active) => (active
+            ? 'px-2 py-0.5 rounded bg-indigo-600 text-white font-medium'
+            : 'px-2 py-0.5 rounded bg-white text-gray-700 border border-gray-300 hover:bg-gray-50');
+        const toggle = multiPlan
+            ? `<div class="inline-flex items-center gap-1 text-xs" role="group" aria-label="2D grid mode">`
+                + `<button type="button" class="${btnCls(showBest)}" data-matrix-mode="best" aria-pressed="${showBest}">Best plan per size</button>`
+                + `<button type="button" class="${btnCls(!showBest)}" data-matrix-mode="plan" aria-pressed="${!showBest}">Only ${esc(shortLabel(planName))}</button>`
+                + '</div>'
+            : '';
+        let html = `<div class="flex flex-wrap items-center justify-between gap-2 mb-1">`
+            + `<h4 class="text-sm font-semibold text-gray-800" data-help="planMatrix" data-help-label="2D sizing grid">${heading}</h4>${toggle}</div>`
+            + `<p class="text-xs text-gray-600 mb-2">${subtitle}</p>`
             + `<div data-scroll-box class="group overflow-x-auto"><table class="min-w-full divide-y divide-gray-200 text-xs border border-gray-200"><thead class="bg-gray-50"><tr>`
             + `<th class="px-2 py-1.5 text-left font-medium text-gray-500">Solar \\ Battery</th>`
             + bSizes.map((b) => `<th class="px-2 py-1.5 text-right font-medium text-gray-500 whitespace-nowrap">${b > 0 ? esc(kwh(b)) : 'No battery'}</th>`).join('')
@@ -910,7 +934,7 @@
                     return;
                 }
                 const npv = cell.fin.npv;
-                const isSelected = current.solarKw === s && current.batteryKwh === b && current.plan === planName;
+                const isSelected = current.solarKw === s && current.batteryKwh === b && current.plan === cell.plan;
                 const isBest = Math.abs(npv - bestNpv) < 0.5 && (s > 0 || b > 0);
                 const bg = isSelected
                     ? 'bg-indigo-100 ring-2 ring-inset ring-indigo-600 font-semibold'
@@ -920,14 +944,23 @@
                             ? 'bg-emerald-50 hover:bg-emerald-100'
                             : 'bg-rose-50 hover:bg-rose-100';
                 const pb = cell.fin.capex.total <= 0 ? '—' : (cell.fin.payback == null ? 'never' : `${cell.fin.payback.toFixed(1)}y`);
-                html += `<td class="px-2 py-1.5 text-right whitespace-nowrap cursor-pointer ${bg}" data-matrix-s="${s}" data-matrix-b="${b}" tabindex="0" role="button">`
+                const planTag = showBest
+                    ? `<div class="text-[10px] text-gray-500 truncate max-w-[6.5rem] ml-auto" title="${esc(label(cell.plan))}">${esc(shortLabel(cell.plan))}</div>`
+                    : '';
+                html += `<td class="px-2 py-1.5 text-right whitespace-nowrap cursor-pointer ${bg}" data-matrix-s="${s}" data-matrix-b="${b}" title="${esc(label(cell.plan))}" tabindex="0" role="button">`
                     + `<div class="${npv >= 0 ? 'text-gray-900' : 'text-red-700'}">${dollars(npv)}</div>`
-                    + `<div class="text-[10px] text-gray-500">${pb}</div></td>`;
+                    + `<div class="text-[10px] text-gray-500">${pb}</div>${planTag}</td>`;
             });
             html += '</tr>';
         });
         html += '</tbody></table></div>';
         box.innerHTML = html;
+        box.querySelectorAll('[data-matrix-mode]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                ui.matrixMode = btn.getAttribute('data-matrix-mode');
+                renderMatrix(list);
+            });
+        });
         const pickCell = (el) => {
             const s = parseFloat(el.getAttribute('data-matrix-s'));
             const b = parseFloat(el.getAttribute('data-matrix-b'));
@@ -1168,7 +1201,7 @@
             if (delivered > 1) {
                 const worth = x.opt.solarOnly - x.bill;
                 let lifeKwh = 0;
-                for (let y = 0; y < f.batteryLife; y++) lifeKwh += delivered * Math.pow(1 - f.batteryFade / 100, y);
+                for (let y = 0; y < f.batteryLife; y++) lifeKwh += delivered * Math.max(0, 1 - (f.batteryFade / 100) * y);
                 const rte = Math.round(((prep.ctx.battery && prep.ctx.battery.rte) || 0.9) * 100);
                 notes.push(`Battery: the new ${kwh(x.batteryKwh)} gives back about ${k(delivered)} kWh a year (about ${(delivered / x.batteryKwh / 365).toFixed(1)} full cycles a day)${r.existing.kwh > 0 ? ' on top of your current battery' : ''}. Each kWh it gives back saves about ${cents((worth / delivered) * 100)}: the gap between the price when it charges (or the feed-in it gives up) and the price when that power is used or sold, less what's lost on the way (${rte}% round trip). It costs ${dollars(x.fin.capex.battery)} after the rebate, about ${cents((x.fin.capex.battery / lifeKwh) * 100)} for each kWh it gives back over ${f.batteryLife} years (before interest). Saving more per kWh than it costs is a good sign.`);
             }
@@ -1191,6 +1224,14 @@
             const b = prep.batteryOf(x.batteryKwh);
             const power = Math.min(15, Math.max(2.5, x.batteryKwh * ((prep.ctx.battery && prep.ctx.battery.kwPerKwh) || 0.4)));
             facts.push(['New battery', `${kwh(x.batteryKwh)} usable, about ${kw(power)} in and out, ${Math.round(b.rte * 100)}% round trip, losing ${f.batteryFade}% of its capacity a year, replaced after ${f.batteryLife} years`]);
+        }
+        if (x.batteryKwh > 0 || r.existing.kwh > 0) {
+            const modeText = r.foresight === 'optimal'
+                ? 'optimal foresight (full-day price knowledge)'
+                : r.foresight === 'tou'
+                    ? 'simple time-of-use rules'
+                    : 'realistic forecast (6-hour rolling lookahead, smoothed spikes, 8% backup buffer)';
+            facts.push(['Battery dispatch', modeText]);
         }
         facts.push(['Export limit', `${s.exportLimit} kW`]);
         facts.push(['Feed-in below zero', r.switchOff ? 'the panels switch off (a "curtailable" inverter); a battery soaks up what it can first' : 'the panels keep sending power out, and that costs you']);
@@ -1285,7 +1326,11 @@
             r.existing.kwh > 0
                 ? `Your ${kwh(r.existing.kwh)} battery is taken out of your readings (an estimate: the meter can't see what it covers at home, so that comes from its size, the days it filled up and ran flat, and your use on nights it was empty), then run again on every plan, together with any new battery. Your panels stay in the readings; new ones are added on top.`
                 : 'New panels are added on top of your meter readings, so panels you already have keep doing what they did.',
-            'The battery covers your home when power is dear, soaks up solar that would sell cheaply, charges from the grid in free or cheap hours, and sells when an export pays well. It knows each day\'s prices in the morning (as fixed plans and Amber\'s forecasts allow), so a real battery may do a little worse, especially on Amber\'s price spikes.',
+            r.foresight === 'optimal'
+                ? 'The battery covers your home when power is dear, soaks up solar that would sell cheaply, charges from the grid in free or cheap hours, and sells when an export pays well. Optimal foresight assumes it knows each day\'s prices in advance, so a real battery will usually do a little worse, especially on Amber\'s price spikes.'
+                : r.foresight === 'tou'
+                    ? 'The battery follows simple time-of-use rules: soaking up cheap solar, charging in cheap off-peak hours, and covering dearer hours without chasing wholesale spikes.'
+                    : 'The battery uses a realistic rolling 6-hour forecast (like Amber\'s SmartShift): it covers dear evening usage, soaks up cheap solar, charges in cheap or free hours, discounts sudden wholesale spikes rather than trading them with hindsight, and keeps an 8% backup buffer. Change "Battery dispatch foresight" under "Roof and panels" to compare against optimal foresight or simple time-of-use rules.',
             `Money: prices rise ${r.f.escalation}% a year; the battery loses ${r.f.batteryFade}% of its capacity a year and is replaced after ${r.f.batteryLife} years; the inverter after ${r.f.inverterLife}; panels lose ${r.f.solarDegradation}% a year. "Worth" is today's money at ${r.f.discount}% a year.`,
             r.switchOff
                 ? 'When a feed-in price is negative (on Amber it happens in the middle of sunny days), a battery soaks up what it can and the panels switch off for the rest, so nothing is paid to export. That takes a "curtailable" inverter, one Amber can switch off remotely. Untick "Panels switch off when the feed-in price is negative" if yours can\'t.'
