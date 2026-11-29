@@ -161,9 +161,12 @@ test('Solar & battery: a NEM12 household gets a best setup, its year month by mo
     await expect(page.locator('#planDetailTitle')).toContainText('no new panels and no battery');
     await expect(page.locator('#planPaybackNotes')).toContainText('Nothing to buy');
 
-    // Ranking by payback puts hardware first.
+    // Ranking by payback puts hardware first and syncs the recommendation card.
     await page.selectOption('#planRankBy', 'payback');
-    await expect(page.locator('#planOptionsTable [data-plan-option="0"] td').nth(0)).not.toHaveText('Nothing new');
+    const pbTop = page.locator('#planOptionsTable [data-plan-option="0"] td');
+    await expect(pbTop.nth(0)).not.toHaveText('Nothing new');
+    const pbPlan = (await pbTop.nth(1).textContent()).trim();
+    await expect(page.locator('#planRecommendation')).toContainText(pbPlan);
 
     // Leaving the tab brings the dates bar back.
     await page.click('#tab-compare');
@@ -275,6 +278,12 @@ test('Solar & battery: a chosen plan to compare against keeps the yardstick; "wh
     expect(against[0]).toBe('Nothing new');
     expect(against[4]).toBe('$0');
     await expect(page.locator('#planOptionsTable [data-plan-option="-1"]')).toContainText('what you compare against');
+    expect(against[6]).toBe('$0');
+    const freeSwitchRow = page.locator('#planOptionsTable [data-plan-option="-2"]');
+    if (await freeSwitchRow.count()) {
+        const freeCells = await cells(freeSwitchRow);
+        expect(freeCells[6]).toMatch(/\$/);
+    }
     await expect(page.locator('#planDetailBody')).toContainText('Compared with nothing new on');
     const best = await cells(page.locator('#planOptionsTable [data-plan-option="0"]'));
 
