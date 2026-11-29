@@ -594,6 +594,151 @@ assert(plans.some((p) => p.config.tou && p.config.tou.free && p.config.tou.free.
     const waitNoEsc = Amber.plannerWaitAYear(batOnlyOpt, Object.assign({}, fDef, { escalation: 0 }));
     const waitEsc5 = Amber.plannerWaitAYear(batOnlyOpt, Object.assign({}, fDef, { escalation: 5 }));
     assert(waitEsc5.change > waitNoEsc.change + 200, `plannerWaitAYear escalates next year's savings ($${waitNoEsc.change.toFixed(0)} vs $${waitEsc5.change.toFixed(0)})`);
+
+    // 8. Partly-cloudy 30-min slot (im0 > 0 && ex0 > 0) in runDayDp: intra-slot pairing without slope clamping.
+    {
+        const pcYear = { days: 1, n: 48 };
+        const pcImp = new Float64Array(48);
+        const pcExp = new Float64Array(48);
+        pcImp[24] = 1.0; // cloudy minutes in half-hour
+        pcExp[24] = 1.0; // sunny minutes in same half-hour
+        pcImp[36] = 2.0; // evening load
+        const pcBuy = new Float64Array(48).fill(30);
+        const pcSell = new Float64Array(48).fill(5);
+        const pcPrices = { buy: pcBuy, sell: pcSell, shadow: new Float64Array(48), noGrid: new Uint8Array(48) };
+        const pcFlows = { imp: pcImp, exp: pcExp, expCap: null };
+        const pcSim = Amber.simulateBattery(pcYear, pcFlows, pcPrices, { kwh: 10, kw: 5, rte: 0.9, wear: 2, foresight: 'optimal' });
+        const netBefore = pcImp.reduce((a, b) => a + b, 0) - pcExp.reduce((a, b) => a + b, 0);
+        const netAfter = pcSim.imp.reduce((a, b) => a + b, 0) - pcSim.exp.reduce((a, b) => a + b, 0);
+        assert(pcSim.imp[24] < 0.15 && pcSim.exp[24] < 0.01 && near(netAfter, netBefore + pcSim.charged - pcSim.discharged, 1e-6),
+            `partly-cloudy slot pairs solar->load via battery (imp[24]=${pcSim.imp[24].toFixed(2)}, exp[24]=${pcSim.exp[24].toFixed(2)})`);
+    }
+
+    // 9. Ausgrid EA029 two-way tariff: BEL-aware switchOffNegative and true underlying dayFeedInScale.
+    {
+        const t = model.tariff;
+        const exRate = t.chargeExGst != null ? t.chargeExGst : t.chargeIncGst / 1.1;
+        const eaYear = Object.assign({}, year, { amberExp: Float64Array.from(year.amberExp) });
+        const juneDay = year.dates.indexOf('2026-06-15');
+        const midSlot = juneDay * 48 + 24; // 12:00-12:30 local & NEM in June
+        const negSlot = juneDay * 48 + 25;
+        // Set every midday slot to +0.5 c/kWh wholesale (below exRate ~1.12c, so raw amberExp > 0),
+        // except one slot at -5 c/kWh wholesale.
+        for (let i = 0; i < year.n; i++) {
+            if (model.midday[i]) eaYear.amberExp[i] = exRate - 0.5;
+        }
+        eaYear.amberExp[negSlot] = exRate + 5.0; // -5 c/kWh wholesale
+        const eaPlan = { name: 'Amber', amber: true };
+        const eaPrep = Amber.plannerPrepare({ year: eaYear, plans: [eaPlan], state: 'NSW', amberModel: model, switchOffNegative: true });
+        // Low exports (well under 6.83 kWh/day BEL): +0.5c wholesale NOT curtailed, -5c IS curtailed.
+        const lowExp = new Float64Array(year.n);
+        lowExp[midSlot] = 2.0;
+        lowExp[negSlot] = 2.0;
+        const resLow = eaPrep.exportsFor(eaPrep.byName.Amber, lowExp);
+        // High exports in June (above 30 * 6.83 = 204.9 kWh BEL): excess at +0.5c (< 1.23c charge) IS curtailed.
+        const highExp = new Float64Array(year.n);
+        const juneLo = year.dates.indexOf('2026-06-01') * 48;
+        const juneHi = (year.dates.indexOf('2026-06-30') + 1) * 48;
+        for (let i = juneLo; i < juneHi; i++) if (model.midday[i]) highExp[i] = 2.0; // ~600 kWh/month >> 204.9 BEL
+        const resHigh = eaPrep.exportsFor(eaPrep.byName.Amber, highExp);
+        let keptJune = 0;
+        for (let i = juneLo; i < juneHi; i++) if (model.midday[i]) keptJune += resHigh.exp[i];
+        const juneBel = t.belKwhPerDay * 30;
+        // dayFeedInScale: 0.5 halves true +0.5c wholesale credit -> +0.25c -> amberExp = exRate - 0.25.
+        const eaHalf = Amber.plannerPrepare({ year: eaYear, plans: [eaPlan], state: 'NSW', amberModel: model, dayFeedInScale: 0.5 });
+        assert(near(resLow.exp[midSlot], 2.0, 1e-6) && resLow.exp[negSlot] === 0 && near(keptJune, juneBel, 0.05)
+            && near(eaHalf.year.amberExp[midSlot], exRate - 0.25, 1e-6),
+            `EA029 BEL curtailment & scaling: +0.5c kept under BEL (${resLow.exp[midSlot].toFixed(1)} kWh), excess capped at BEL (${keptJune.toFixed(1)} vs ${juneBel.toFixed(1)} kWh), half-FiT scales true wholesale`);
+    }
+
+    // 10. plannerExtraLoads DST overnight EV ordering and evShortfall reporting.
+    {
+        const evDst = Amber.plannerExtraLoads(year, { ev: { kmPerYear: 10000, chargeAt: 'overnight' } }, 'Australia/Sydney');
+        const jan15 = year.dates.indexOf('2026-01-15');
+        // In AEDT (UTC+11), local 00:00 of Jan 15 is NEM 23:00 of Jan 14 (slot 46), and local 01:00 is slot 0 of Jan 15.
+        const atLocal00 = evDst.extra[(jan15 - 1) * 48 + 46];
+        const atLocal03 = evDst.extra[jan15 * 48 + 4];
+        const evHuge = Amber.plannerExtraLoads(year, { ev: { kmPerYear: 120000, chargeAt: 'overnight' } }, 'Australia/Sydney');
+        assert(atLocal00 >= 3.49 && atLocal03 === 0 && evDst.evShortfall === 0 && evHuge.evShortfall > 5000,
+            `DST overnight EV starts at local 00:00 (${atLocal00.toFixed(2)} kWh, 03:00=${atLocal03}) and reports shortfall (${evHuge.evShortfall.toFixed(0)} kWh/yr)`);
+    }
+
+    // 11. Split demand windows (morning + evening) are shaved independently by waterFillPeak.
+    {
+        const splitDays = 3;
+        const splitYear = { days: splitDays, n: splitDays * 48 };
+        const spImp = new Float64Array(splitYear.n).fill(0.2);
+        const spExp = new Float64Array(splitYear.n);
+        const spBuy = new Float64Array(splitYear.n).fill(15);
+        const spSell = new Float64Array(splitYear.n).fill(5);
+        const spDem = new Uint8Array(splitYear.n);
+        const spDemM = new Float64Array(splitYear.n);
+        const spNoG = new Uint8Array(splitYear.n);
+        for (let d = 0; d < splitDays; d++) {
+            for (let s = 14; s < 18; s++) { spDem[d * 48 + s] = 1; spDemM[d * 48 + s] = 2000; spNoG[d * 48 + s] = 1; }
+            for (let s = 34; s < 38; s++) { spDem[d * 48 + s] = 1; spDemM[d * 48 + s] = 2000; spNoG[d * 48 + s] = 1; }
+            spImp[d * 48 + 15] = 4.0; // morning spike
+            spImp[d * 48 + 35] = 4.0; // evening spike
+            for (let s = 20; s < 30; s++) spExp[d * 48 + s] = 2.0; // midday solar to recharge between windows
+        }
+        const spPrices = {
+            buy: spBuy, sell: spSell, shadow: new Float64Array(splitYear.n), noGrid: spNoG,
+            demandSlot: spDem, demandMarginal: spDemM, monthOf: new Int16Array(splitDays)
+        };
+        const spSim = Amber.simulateBattery(splitYear, { imp: spImp, exp: spExp, expCap: null }, spPrices, { kwh: 8, kw: 5, rte: 0.9, wear: 2, foresight: 'optimal' });
+        let maxDem = 0;
+        for (let i = 0; i < splitYear.n; i++) if (spDem[i] && spSim.imp[i] > maxDem) maxDem = spSim.imp[i];
+        assert(maxDem <= 1.6, `split morning+evening demand windows both shaved cleanly (peak ${maxDem.toFixed(2)} kWh <= 1.6)`);
+    }
+
+    // 12. 3-tier EV/TOU plan uses universal continuous DP in optimal & realistic modes, and default foresight is realistic.
+    {
+        const ev3Plan = {
+            name: 'ThreeTierEV',
+            config: {
+                rateType: 'tou', daily: 100, feedIn: 5, cl: 15,
+                tou: {
+                    offpeak: { rate: 8, windows: [{ start: '00:00', end: '06:00' }] },
+                    peak: { rate: 50, windows: [{ start: '15:00', end: '21:00' }] },
+                    shoulder: { rate: 25 }
+                }
+            }
+        };
+        const ev3Card = Amber.planRateCard(year, ev3Plan.config, 'NSW');
+        const ev3Prices = Amber.plannerBatteryPrices(year, ev3Plan, ev3Card, model);
+        const ev3Flows = { imp: year.imp, exp: new Float64Array(year.n), cl: year.cl, expCap: null };
+        const simOpt = Amber.simulateBattery(year, ev3Flows, ev3Prices, { kwh: 10, kw: 5, rte: 0.9, wear: 2, foresight: 'optimal' });
+        const simReal = Amber.simulateBattery(year, ev3Flows, ev3Prices, { kwh: 10, kw: 5, rte: 0.9, wear: 2, foresight: 'realistic' });
+        const simDef = Amber.simulateBattery(year, ev3Flows, ev3Prices, { kwh: 10, kw: 5, rte: 0.9, wear: 2 });
+        const cOpt = Amber.planCardCost(year, ev3Card, simOpt.imp, simOpt.exp, year.cl).total;
+        const cReal = Amber.planCardCost(year, ev3Card, simReal.imp, simReal.exp, year.cl).total;
+        const cDef = Amber.planCardCost(year, ev3Card, simDef.imp, simDef.exp, year.cl).total;
+        assert(cOpt <= cReal + 1e-6 && near(cDef, cReal, 1e-9) && simOpt.gridCharged > 1500,
+            `3-tier TOU DP: optimal ($${cOpt.toFixed(0)}) <= realistic ($${cReal.toFixed(0)}), default matches realistic ($${cDef.toFixed(0)})`);
+    }
+
+    // 13. solar.js panel-AOI half-hour splitting preserves energy and distinguishes East vs West timing.
+    {
+        const syd = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '..', 'data', 'solar', 'sydney.json'), 'utf8'));
+        const eHours = Amber.solarHourlyPerKw(syd, { tilt: 30, orientation: 'east' });
+        const eSlots = Amber.solarSlotsPerKw(year, syd, { tilt: 30, orientation: 'east' });
+        const wSlots = Amber.solarSlotsPerKw(year, syd, { tilt: 30, orientation: 'west' });
+        const sumH = eHours.reduce((a, b) => a + b, 0);
+        const sumE = eSlots.reduce((a, b) => a + b, 0);
+        // At 11:00-12:00 NEM (slots 22 & 23), East faces morning sun (declining) while West faces afternoon sun (rising).
+        let eFirst = 0;
+        let eSecond = 0;
+        let wFirst = 0;
+        let wSecond = 0;
+        for (let d = 0; d < year.days; d++) {
+            eFirst += eSlots[d * 48 + 22];
+            eSecond += eSlots[d * 48 + 23];
+            wFirst += wSlots[d * 48 + 22];
+            wSecond += wSlots[d * 48 + 23];
+        }
+        assert(Math.abs(sumE / sumH - 1) < 0.01 && eFirst / (eFirst + eSecond) > wFirst / (wFirst + wSecond) + 0.02,
+            `AOI half-hour split preserves energy (${sumE.toFixed(0)} vs ${sumH.toFixed(0)} kWh) and separates E (${(100 * eFirst / (eFirst + eSecond)).toFixed(1)}% first half) vs W (${(100 * wFirst / (wFirst + wSecond)).toFixed(1)}%)`);
+    }
 }
 
 Promise.all(pending).then(finish, (err) => { console.error(err); failed += 1; finish(); });

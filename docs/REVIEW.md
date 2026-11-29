@@ -35,7 +35,7 @@ These are the properties the tests guard and that users rely on. A change that b
 | Feed-in caps and windows, free windows | Daily caps shared across channels, over-cap rates, Ausgrid's EA029 midday export allowance and charge. These are easy to get subtly wrong. | `costs.js` (`householdCappedSplits`, `settleAmberFeedIn`, `applyAmberFeedInSettlement`) |
 | Demand charges | Monthly peaks, demand windows, seasonal rates, days counted per month. | `costs.js` (`calculateMonthDemandTariff`, …), `planner.js` (card demand) |
 | The NEM12 estimate | Loss factors other than Ausgrid's are typical values; controlled load is guessed from channel shape. | `estimate.js`, `networks.js` |
-| Battery dispatch | A per-day heuristic with perfect daily foresight. It's optimistic for real batteries, especially on Amber price spikes. | `planner.js` `simulateBattery` |
+| Battery dispatch | Continuous daily DP (or threshold search on capped plans), defaulting to realistic rolling 6-hour forecast with 8% reserve and spike dampening, plus optional optimal-foresight and simple TOU modes. | `planner.js` `simulateBattery` |
 | Unwinding an existing battery | Estimates what the battery covered at home, which the meter can't see. The check card shows the gap against real readings. | `planner.js` `plannerUnwindBattery`, `plannerExistingCheck` |
 | Finance | Price rises, wear, replacements, residual value, payback "ahead for good", IRR. Small errors move recommendations. | `planner.js` `plannerFinance`, `plannerKeenLevel`, `plannerWaitAYear` |
 | Bill parsing | Depends on the layout of Amber's PDF text; new layouts break it. Unreadable bills show the text read. | `bill.js` |
@@ -71,7 +71,7 @@ These are the properties the tests guard and that users rely on. A change that b
 | `unit-redispatch.js` | Free? re-scheduling |
 | `unit-import.js` | Amber CSV import |
 | `unit-estimate.js` | NEM12 parsing and the Amber price rebuild |
-| `unit-battery.js` | The planner's battery against the exact optimum (dynamic programming over stored energy) on two weeks of real NSW prices and on a time-of-use plan: it finds about 91% and 99.7% of the best possible saving; realistic foresight finds less |
+| `unit-battery.js` | The planner's battery against the exact optimum (dynamic programming over stored energy) on two weeks of real NSW prices and on a time-of-use plan: `optimal` finds ~100% on both; `realistic` (default) captures ~89% on Amber and ~97% on TOU |
 | `unit-planner.js` | Planner: parity with Compare, flows, export limit, battery energy balance, existing battery, negative feed-in, midday halving, finance and ratings |
 | `unit-review.js` | Regression checks from an earlier review: household caps across channels, export settlement, missing vs zero days, CSV backup timestamps |
 | `autoload`, `cache`, `import`, `review` specs | Opening state, the cache, CSV import and backup round trip |
