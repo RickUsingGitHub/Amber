@@ -43,16 +43,24 @@
         });
     }
 
+    // HTML5 <input type="time"> rejects "24:00" and blanks the input; map midnight end to "00:00"
+    // (or "23:59" for full-day 00:00–24:00), which timeInWindow & windowHoursOn treat identically.
+    function normalizeTimeForInput(value, startVal) {
+        const s = String(value || '').trim();
+        if (s === '24:00') return startVal && startVal !== '00:00' ? '00:00' : '23:59';
+        return /^\d{2}:\d{2}$/.test(s) ? s : '00:00';
+    }
+
     function addWindowRow(container, windowData, includeRate) {
         if (!container) return;
         const windowDiv = document.createElement('div');
         windowDiv.className = 'tou-window relative bg-white border border-gray-300 p-2 rounded shadow-sm text-sm';
-        const startVal = windowData && windowData.start ? windowData.start : '00:00';
-        const endVal = windowData && windowData.end ? windowData.end : '00:00';
+        const startVal = normalizeTimeForInput(windowData && windowData.start ? windowData.start : '00:00');
+        const endVal = normalizeTimeForInput(windowData && windowData.end ? windowData.end : '00:00', startVal);
         const daysArr = windowData && windowData.days ? windowData.days : [1, 2, 3, 4, 5, 6, 0];
-        const rateVal = windowData && windowData.rate != null ? windowData.rate : '';
-        const capVal = windowData && windowData.capKwh != null ? windowData.capKwh : '';
-        const overVal = windowData && windowData.overRate != null ? windowData.overRate : '';
+        const rateVal = windowData && windowData.rate != null ? Amber.escapeHTML(windowData.rate) : '';
+        const capVal = windowData && windowData.capKwh != null ? Amber.escapeHTML(windowData.capKwh) : '';
+        const overVal = windowData && windowData.overRate != null ? Amber.escapeHTML(windowData.overRate) : '';
         const rateField = includeRate
             ? `<div class="mt-1"><label class="text-xs font-medium text-gray-600">Solar rate at these times (c/kWh)</label><input type="number" step="0.0001" class="tou-rate w-full text-xs p-1 border border-gray-300 rounded" value="${rateVal}"></div>
                <div class="grid grid-cols-2 gap-2 mt-1">
@@ -68,8 +76,8 @@
         windowDiv.innerHTML = `
             <button type="button" class="absolute top-1 right-1 text-gray-400 hover:text-red-500 font-bold px-1" title="Remove these hours" data-remove-window="1" aria-label="Remove these hours">×</button>
             <div class="grid grid-cols-2 gap-2 pr-6">
-                <div><label class="text-xs font-medium text-gray-600">From</label><input type="time" class="tou-start w-full text-xs p-1 border border-gray-300 rounded" value="${startVal}"></div>
-                <div><label class="text-xs font-medium text-gray-600">To</label><input type="time" class="tou-end w-full text-xs p-1 border border-gray-300 rounded" value="${endVal}"></div>
+                <div><label class="text-xs font-medium text-gray-600">From</label><input type="time" class="tou-start w-full text-xs p-1 border border-gray-300 rounded" value="${Amber.escapeHTML(startVal)}"></div>
+                <div><label class="text-xs font-medium text-gray-600">To</label><input type="time" class="tou-end w-full text-xs p-1 border border-gray-300 rounded" value="${Amber.escapeHTML(endVal)}"></div>
             </div>
             ${rateField}
             ${monthsNote}
@@ -101,8 +109,10 @@
     function setRatesDetailsOpen(open, persist) {
         const details = $('ratesDetails');
         const label = $('ratesDetailsToggleLabel');
+        const toggle = $('ratesDetailsToggle');
         details.classList.toggle('hidden', !open);
         label.textContent = open ? 'Hide this plan\'s prices' : 'Show this plan\'s prices';
+        if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
         if (persist !== false) localStorage.setItem('ratesDetailsOpen', open ? 'true' : 'false');
     }
 
@@ -185,7 +195,7 @@
         }
         applyPlanTemplate();
         saveAllSettings();
-        if (state.cachedChannelData && state.lastFetchedStartDate) {
+        if (state.cachedChannelData && state.lastFetchedStartDate && !state.fetching) {
             app.recalculateAndShow(false);
             if (options.scroll) $('resultsSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
         } else {
@@ -195,12 +205,18 @@
 
     // ---------- The form as a plan, and a plan into the form ----------
 
+    function formNumber(id, nonNegative) {
+        const v = parseFloat($(id).value);
+        if (!Number.isFinite(v)) return 0;
+        return nonNegative ? Math.max(0, v) : v;
+    }
+
     function createPlanObjectFromForm() {
         const rateType = document.querySelector('input[name="rateType"]:checked').value;
         const isDemandEnabled = $('enableDemandTariff').checked;
         const demandConfig = {
             e: isDemandEnabled,
-            r: isDemandEnabled ? parseFloat($('demandRate').value) : 0,
+            r: isDemandEnabled ? formNumber('demandRate', true) : 0,
             s: isDemandEnabled ? $('demandWindowStart').value : '16:00',
             f: isDemandEnabled ? $('demandWindowEnd').value : '21:00',
             days: isDemandEnabled ? Array.from($('demandDaysContainer').querySelectorAll('input:checked')).map((cb) => parseInt(cb.value, 10)) : []
@@ -228,10 +244,10 @@
         if (rateType === 'flat') {
             return {
                 rateType: 'flat',
-                daily: parseFloat($('dailyConnectionRate').value),
-                flat: parseFloat($('otherSupplierRate').value),
-                cl: parseFloat($('otherSupplierControlledLoadFlat').value) || 0,
-                feedIn: parseFloat($('otherSupplierFeedInRateFlat').value),
+                daily: formNumber('dailyConnectionRate', true),
+                flat: formNumber('otherSupplierRate'),
+                cl: formNumber('otherSupplierControlledLoadFlat'),
+                feedIn: formNumber('otherSupplierFeedInRateFlat'),
                 feedInWindows,
                 demand: demandConfig,
                 clock,
@@ -240,9 +256,9 @@
         }
         return {
             rateType: 'tou',
-            daily: parseFloat($('dailyConnectionRate').value),
-            feedIn: parseFloat($('otherSupplierFeedInRateTou').value),
-            cl: parseFloat($('tou_controlled_load_rate').value),
+            daily: formNumber('dailyConnectionRate', true),
+            feedIn: formNumber('otherSupplierFeedInRateTou'),
+            cl: formNumber('tou_controlled_load_rate'),
             feedInWindows,
             tou: TOU_PERIODS.reduce((tou, period) => {
                 const settings = getPeriodSettings(period);
@@ -331,8 +347,9 @@
         if (demand.e) {
             $('demandTariffInputs').classList.remove('hidden');
             $('demandRate').value = demand.r || 0;
-            $('demandWindowStart').value = demand.s || '16:00';
-            $('demandWindowEnd').value = demand.f || '21:00';
+            const dStart = normalizeTimeForInput(demand.s || '16:00');
+            $('demandWindowStart').value = dStart;
+            $('demandWindowEnd').value = normalizeTimeForInput(demand.f || '21:00', dStart);
             $('demandDaysContainer').querySelectorAll('input[type="checkbox"]').forEach((cb) => {
                 cb.checked = (demand.days || []).includes(parseInt(cb.value, 10));
             });
@@ -444,11 +461,11 @@
             }
         }
         const savedFlatRate = localStorage.getItem('flatRate');
-        if (savedFlatRate) $('otherSupplierRate').value = savedFlatRate;
+        if (savedFlatRate !== null) $('otherSupplierRate').value = savedFlatRate;
         const savedFlatFeedIn = localStorage.getItem('flatFeedInRate');
-        if (savedFlatFeedIn) $('otherSupplierFeedInRateFlat').value = savedFlatFeedIn;
+        if (savedFlatFeedIn !== null) $('otherSupplierFeedInRateFlat').value = savedFlatFeedIn;
         const savedFlatCl = localStorage.getItem('flatControlledLoad');
-        if (savedFlatCl) $('otherSupplierControlledLoadFlat').value = savedFlatCl;
+        if (savedFlatCl !== null) $('otherSupplierControlledLoadFlat').value = savedFlatCl;
 
         // Saved settings that can't be read (damaged, or from a much older version) are skipped,
         // leaving that part of the form as it starts out, rather than stopping the page loading.
@@ -476,15 +493,16 @@
         }
 
         const savedDaily = localStorage.getItem('dailyConnectionRate');
-        if (savedDaily) $('dailyConnectionRate').value = savedDaily;
+        if (savedDaily !== null) $('dailyConnectionRate').value = savedDaily;
         app.loadAmberChargeFields();
 
         const settings = app.storedJson('demandSettings', null);
         if (settings) {
             $('enableDemandTariff').checked = !!settings.enabled;
             if (settings.rate != null) $('demandRate').value = settings.rate;
-            if (settings.start) $('demandWindowStart').value = settings.start;
-            if (settings.end) $('demandWindowEnd').value = settings.end;
+            const dStart = settings.start ? normalizeTimeForInput(settings.start) : '';
+            if (dStart) $('demandWindowStart').value = dStart;
+            if (settings.end) $('demandWindowEnd').value = normalizeTimeForInput(settings.end, dStart || $('demandWindowStart').value);
             if (settings.enabled) $('demandTariffInputs').classList.remove('hidden');
             const days = Array.isArray(settings.days) ? settings.days : [];
             $('demandDaysContainer').querySelectorAll('input[type="checkbox"]').forEach((cb) => {
@@ -493,8 +511,15 @@
         }
 
         const feedInWindows = app.storedJson('feedInWindows', []).filter((win) => win && typeof win === 'object');
-        if (localStorage.getItem('enableFeedInTou') === 'true' || feedInWindows.length) {
+        const savedFeedInTou = localStorage.getItem('enableFeedInTou');
+        if (savedFeedInTou === 'true' || (savedFeedInTou === null && feedInWindows.length)) {
             applyFeedInWindows(feedInWindows);
+        } else if (feedInWindows.length) {
+            const container = $('feedInWindowsContainer');
+            container.innerHTML = '';
+            feedInWindows.forEach((win) => addWindowRow(container, win, true));
+            $('enableFeedInTou').checked = false;
+            $('feedInWindowsSection').classList.add('hidden');
         }
 
         // The saved form was filled from a built-in plan whose published prices have changed since
@@ -628,14 +653,20 @@
                     const stateCode = parsed.state || $('stateSelector').value || 'NSW';
                     if ($('stateSelector').value !== stateCode) $('stateSelector').value = stateCode;
                     if (!state.templates[stateCode]) state.templates[stateCode] = {};
-                    state.templates[stateCode][parsed.name] = parsed.plan;
+                    let importName = parsed.name;
+                    if (isBuiltInPlan(stateCode, importName)) importName += ' (imported)';
+                    state.templates[stateCode][importName] = parsed.plan;
                     const customPlans = storedCustomPlans();
                     if (!customPlans[stateCode]) customPlans[stateCode] = {};
-                    customPlans[stateCode][parsed.name] = parsed.plan;
+                    customPlans[stateCode][importName] = parsed.plan;
                     localStorage.setItem('customSupplierPlans', JSON.stringify(customPlans));
                     updatePlanSelector(stateCode);
-                    selectSupplierPlan(parsed.name, { fromChange: true });
-                    setStatus(`Imported "${parsed.name}" (${stateCode}).`, false);
+                    if (visiblePlanNames(stateCode).includes(importName)) {
+                        selectSupplierPlan(importName, { fromChange: true });
+                        setStatus(`Imported "${importName}" (${stateCode}).`, false);
+                    } else {
+                        setStatus(`Imported "${importName}" (${stateCode}), but it doesn't match your site's electricity network so it isn't listed for this site.`, true);
+                    }
                 }).catch(() => {
                     setStatus('Could not read that file.', true);
                 }).finally(() => {

@@ -28,15 +28,20 @@
         try { localStorage.setItem(LOCAL_SITES_KEY, JSON.stringify(list)); } catch (e) { /* ignore */ }
     }
 
-    function populateSites(sites) {
-        state.sites = (sites || []).filter((s) => !s.local).concat(loadLocalSites());
+    function populateSites(sites, opts) {
+        const deferLocal = !!(opts && opts.deferLocalFallback);
+        const apiSites = (sites || []).filter((s) => !s.local);
+        state.sites = apiSites.concat(loadLocalSites());
         const select = $('siteSelector');
         const row = $('siteSelectorRow');
         select.innerHTML = '';
         if (!state.sites.length) {
+            state.currentSiteId = null;
             row.classList.add('hidden');
             syncSiteMode();
+            app.updatePlanSelector(app.currentStateCode());
             renderLocalSites();
+            updateCacheSummary();
             if (state.ready) app.syncConnectedUi();
             return;
         }
@@ -51,6 +56,15 @@
             option.textContent = `${nmi}${network}${status}`;
             select.appendChild(option);
         });
+        // While an Amber API key's saved site is still loading on startup, don't fall back to a
+        // local NEM12 site and clobber selectedSiteId before fetchSites returns.
+        if (deferLocal && !apiSites.length && !state.sites.some((s) => s.id === saved)) {
+            select.value = '';
+            state.currentSiteId = null;
+            renderLocalSites();
+            if (state.ready) app.syncConnectedUi();
+            return;
+        }
         const match = state.sites.find((s) => s.id === saved) || state.sites.find((s) => s.status === 'active') || state.sites[0];
         select.value = match.id;
         state.currentSiteId = match.id;
@@ -122,10 +136,8 @@
             saveLocalSites(loadLocalSites().filter((s) => s.id !== id));
             populateSites(state.sites);
             if (wasSelected) {
-                state.cachedChannelData = null;
-                state.lastFetchTimestamp = null;
-                state.monthly = null;
-                state.batteryShift = null;
+                app.clearComparisonState();
+                updateCacheSummary();
             }
             try { await Amber.deleteSiteCache(await Amber.openDb(), id); } catch (err) { console.error(err); }
         }));
@@ -163,11 +175,16 @@
 
     async function updateCacheSummary() {
         const el = $('usageCacheSummary');
+        if (!el) return;
         const site = app.selectedSite();
-        if (!el || !site || !root.indexedDB) return;
+        if (!site || !root.indexedDB) {
+            el.textContent = '';
+            return;
+        }
         try {
             const db = await Amber.openDb();
             const cache = await Amber.loadAllSiteCache(db, site.id);
+            if ((app.selectedSite() && app.selectedSite().id) !== site.id) return;
             const days = cache.dates.filter((d) => cache.byDate[d] && cache.byDate[d].length).sort();
             const imported = days.filter((d) => cache.byDate[d].some((i) => i.source === 'csv')).length;
             el.textContent = days.length
@@ -226,6 +243,9 @@
             state.lastFetchTimestamp = null;
             state.monthly = null;
             state.batteryShift = null;
+            state.batteryDetect = null;
+            state.billData = null;
+            app.renderBillCheck();
             if (span) {
                 $('startDate').value = span.start;
                 $('endDate').value = span.end;
@@ -279,6 +299,9 @@
         };
     }
 
+    let nem12Building = false;
+    let nem12BuildRun = 0;
+
     function renderNem12Options(keepTariff) {
         const p = state.nem12;
         const box = $('nem12Options');
@@ -317,7 +340,11 @@
         const hasCl = Object.values(p.roles).includes('controlledLoad');
         const exportOptions = net ? [{ value: '', label: 'None (feed-in at the wholesale price)' }].concat(
             Object.keys(net.exportTariffs || {}).map((code) => ({ value: code, label: `${code}: ${net.exportTariffs[code].name}` }))) : [];
-        fillSelect($('nem12Export'), exportOptions, net ? (net.defaultExport || '') : '');
+        const prevExport = keepTariff ? $('nem12Export').value : null;
+        const chosenExport = keepTariff && exportOptions.some((o) => o.value === prevExport)
+            ? prevExport
+            : (net ? (net.defaultExport || '') : '');
+        fillSelect($('nem12Export'), exportOptions, chosenExport);
         $('nem12ExportRow').classList.toggle('hidden', !net || !hasFeedIn || !!(tariff && tariff.export) || exportOptions.length < 2);
         // A controlled load that also runs in the day is on the second (longer-hours) tariff.
         const clCodes = net ? Object.keys(net.controlled || {}) : [];
@@ -337,11 +364,12 @@
                 renderNem12Options(true);
             });
         });
-        $('nem12Build').disabled = !net;
+        $('nem12Build').disabled = !net || nem12Building;
     }
 
     async function handleNem12File(file) {
         if (!file) return;
+        ++nem12BuildRun;
         setNem12Status('Reading the file…', false);
         try {
             const text = await file.text();
@@ -366,7 +394,7 @@
 
     async function buildNem12Estimate() {
         const p = state.nem12;
-        if (!p) return;
+        if (!p || nem12Building) return;
         if (state.fetching) {
             setNem12Status('Wait for the Compare in progress to finish, then try again.', true);
             return;
@@ -374,6 +402,8 @@
         const sel = nem12Selection();
         if (!sel.net) { setNem12Status('Choose the electricity network first.', true); return; }
         const nmiData = p.parsed.nmis[p.parsed.nmi];
+        const run = ++nem12BuildRun;
+        nem12Building = true;
         $('nem12Build').disabled = true;
         try {
             setNem12Status('Loading wholesale prices…', false);
@@ -384,8 +414,10 @@
             } catch (err) {
                 throw new Error('Could not load wholesale prices. Open the app from its web address rather than as a file.');
             }
+            if (run !== nem12BuildRun || state.nem12 !== p) return;
             setNem12Status('Pricing every interval…', false);
             await Amber.sleep(0);
+            if (run !== nem12BuildRun || state.nem12 !== p) return;
             const est = Amber.estimateAmberUsage(nmiData, Object.assign({}, sel, { prices }));
             const dates = Object.keys(est.days).sort();
             if (!Object.keys(prices).length) throw new Error('Could not load wholesale prices for these dates. If the app was opened as a file, open it from its web address instead.');
@@ -398,6 +430,7 @@
             const db = await Amber.openDb();
             await Amber.deleteSiteCache(db, site.id);
             await Amber.writeUsageImport(db, dates.map((d) => ({ id: `${site.id}_${d}`, data: est.days[d], date: d })));
+            if (run !== nem12BuildRun || state.nem12 !== p) return;
             const list = loadLocalSites().filter((s) => s.id !== site.id);
             list.push(site);
             saveLocalSites(list);
@@ -406,11 +439,7 @@
             $('siteSelector').value = site.id;
             syncSiteMode();
             app.updatePlanSelector(app.currentStateCode());
-            state.cachedChannelData = null;
-            state.lastFetchTimestamp = null;
-            state.monthly = null;
-            state.batteryShift = null;
-            state.batteryDetect = null;
+            app.clearComparisonState();
 
             const notes = [`Estimated Amber's prices for ${dates.length} days (${app.fmtDate(dates[0])} – ${app.fmtDate(dates[dates.length - 1])}) on ${sel.net.name} ${sel.tariffCode}.`];
             if (est.missingPrice.length) notes.push(`${est.missingPrice.length} day${est.missingPrice.length === 1 ? ' has' : 's have'} no wholesale prices yet and ${est.missingPrice.length === 1 ? 'was' : 'were'} left out.`);
@@ -422,12 +451,13 @@
             $('startDate').value = span ? span.start : dates[0];
             $('endDate').value = span ? span.end : dates[dates.length - 1];
             app.selectTab('compare');
-            app.fetchAndCompare();
+            if (!state.fetching) app.fetchAndCompare();
         } catch (err) {
             console.error(err);
-            setNem12Status(err && err.message ? err.message : 'Could not estimate Amber for that file.', true);
+            if (run === nem12BuildRun) setNem12Status(err && err.message ? err.message : 'Could not estimate Amber for that file.', true);
         } finally {
-            $('nem12Build').disabled = false;
+            nem12Building = false;
+            $('nem12Build').disabled = !Amber.NETWORKS[$('nem12Network').value];
         }
     }
 
@@ -437,16 +467,14 @@
     function setupImports() {
         $('usageCsvFile').addEventListener('change', (e) => handleUsageCsvFile(e.target.files[0]));
         $('siteSelector').addEventListener('change', () => {
-            state.cachedChannelData = null;
-            state.monthly = null;
-            state.lastFetchTimestamp = null;
-            state.batteryShift = null;
-            state.billData = null;
+            state.currentSiteId = $('siteSelector').value || null;
             state.stateChosenByHand = false;
+            app.clearComparisonState();
             syncSiteMode();
             app.updatePlanSelector(app.currentStateCode());
             app.saveAllSettings();
             renderLocalSites();
+            updateCacheSummary();
         });
         $('nem12File').addEventListener('change', (e) => handleNem12File(e.target.files && e.target.files[0]));
         const nmiSel = $('nem12Nmi');

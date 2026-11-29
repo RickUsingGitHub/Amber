@@ -13,7 +13,7 @@
 
     function splitLine(line) {
         if (line.indexOf('"') === -1) return line.split(',');
-        return line.split(',').map((f) => f.replace(/^"(.*)"$/, '$1'));
+        return line.split(',').map((f) => f.trim().replace(/^"(.*)"$/, '$1').trim());
     }
 
     // NEM12 data rows: "200,<NMI>,..." details and "300,<YYYYMMDD>,<values>..." readings.
@@ -111,7 +111,13 @@
         Object.keys(out.nmis).forEach((nmi) => {
             const n = out.nmis[nmi];
             const days = new Set();
-            Object.values(n.channels).forEach((c) => Object.keys(c.days).forEach((d) => days.add(d)));
+            Object.values(n.channels).forEach((c) => {
+                Object.keys(c.days).forEach((d) => days.add(d));
+                c.incompleteDays = Array.from(n.incomplete)
+                    .filter((k) => k.startsWith(`${c.suffix}|`))
+                    .map((k) => k.split('|')[1])
+                    .sort();
+            });
             n.days = Array.from(days).sort();
             n.incompleteDays = Array.from(new Set(Array.from(n.incomplete).map((k) => k.split('|')[1]))).sort();
             delete n.incomplete;
@@ -203,8 +209,13 @@
 
     /** Load the 5-minute price files for a region (browser: data/prices/...). Missing months are left out. */
     Amber.loadRegionPrices = async function (region, months, fetcher) {
-        const get = fetcher || (async (url) => {
-            const res = await fetch(url, { cache: 'force-cache' });
+        // Completed past months are immutable (force-cache); current & previous month are refreshed weekly.
+        const nemNow = new Date(Date.now() + 10 * 3600000);
+        const prevMonthDate = new Date(Date.UTC(nemNow.getUTCFullYear(), nemNow.getUTCMonth() - 1, 1));
+        const immutableBefore = prevMonthDate.toISOString().substring(0, 7);
+        const get = fetcher || (async (url, month) => {
+            const cache = month && month < immutableBefore ? 'force-cache' : 'no-cache';
+            const res = await fetch(url, { cache });
             if (!res.ok) return null;
             return res.json();
         });
@@ -212,7 +223,7 @@
         await Promise.all(months.map(async (month) => {
             const key = `${region}/${month}`;
             if (!priceCache[key]) {
-                priceCache[key] = get(`data/prices/${region}/${month}.json`).catch(() => null);
+                priceCache[key] = get(`data/prices/${region}/${month}.json`, month).catch(() => null);
             }
             const data = await priceCache[key];
             if (data && Array.isArray(data.rrp)) out[month] = data.rrp;
@@ -282,11 +293,20 @@
         const rates = {
             connectionCents: Math.round(daily * 1.1 * 1000) / 1000,
             subscriptionCents: Amber.AMBER_SUBSCRIPTION_CENTS,
-            demandCents: tariff.demand ? Math.round(tariff.demand.rate * 1.1 * 1000) / 1000 : 0
+            demandCents: tariff.demand
+                ? Math.round((tariff.demand.monthly ? tariff.demand.monthly / 30.4375 : tariff.demand.rate) * 1.1 * 1000) / 1000
+                : 0
         };
         if (tariff.demand && tariff.demand.byMonth) {
             rates.demandByMonth = {};
             Object.keys(tariff.demand.byMonth).forEach((m) => { rates.demandByMonth[m] = Math.round(tariff.demand.byMonth[m] * 1.1 * 1000) / 1000; });
+        } else if (tariff.demand && tariff.demand.monthly) {
+            // Monthly demand fee billed evenly over each month's calendar days so costs.js matches the monthly total.
+            const monthDays = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            rates.demandByMonth = {};
+            monthDays.forEach((d, idx) => {
+                rates.demandByMonth[idx + 1] = Math.round((tariff.demand.monthly / d) * 1.1 * 1000) / 1000;
+            });
         }
         return rates;
     };
@@ -305,29 +325,51 @@
         const exp = exportSpec(net, tariff, o.exportCode);
         const cl = controlledSpec(net, tariff, o.clCode);
         const timeZone = Amber.STATE_TIMEZONES[net.state] || 'Australia/Sydney';
-        const clockOpts = { clock: 'local', timeZone };
+        const clockOpts = { clock: net.clock || 'local', timeZone };
         const lf = o.lossFactor || net.lossFactor || 1.05;
         const c = net.charges;
         const adder = c.environmental + c.market + c.hedging + (o.greenPower ? c.greenPower : 0);
         const prices = o.prices || {};
         const roles = o.roles || Amber.guessNem12Roles(nmiData);
-        const demandWindow = tariff.demand ? tariff.demand.window : null;
+        const demandWindows = tariff.demand
+            ? (tariff.demand.windows || (tariff.demand.window ? [tariff.demand.window] : []))
+            : [];
         const days = {};
         const missingPrice = new Set();
         const summary = { generalKwh: 0, controlledKwh: 0, exportKwh: 0, wholesaleCents: 0, capCreditCents: 0, quarters: {} };
 
         const channels = Object.values(nmiData.channels).filter((ch) => roles[ch.suffix] && roles[ch.suffix] !== 'ignore');
         const allDates = new Set();
-        channels.forEach((ch) => Object.keys(ch.days).forEach((d) => allDates.add(d)));
-        // Every channel must have the day for it to count as a whole day.
-        const dates = Array.from(allDates).filter((d) => channels.every((ch) => ch.days[d])).sort();
+        const channelMeta = channels.map((ch) => {
+            const chDays = Object.keys(ch.days).sort();
+            chDays.forEach((d) => allDates.add(d));
+            return {
+                ch,
+                first: chDays[0] || null,
+                last: chDays[chDays.length - 1] || null,
+                incomplete: new Set(ch.incompleteDays || [])
+            };
+        });
+        // Keep every date where at least one active channel has data and no channel active on that
+        // date is missing readings (allows mid-year solar installs and meter replacements).
+        const dates = Array.from(allDates).filter((d) => {
+            let hasAny = false;
+            for (let i = 0; i < channelMeta.length; i++) {
+                const m = channelMeta[i];
+                if (m.incomplete.has(d)) return false;
+                const active = m.first && d >= m.first && d <= m.last;
+                if (m.ch.days[d]) hasAny = true;
+                else if (active) return false;
+            }
+            return hasAny;
+        }).sort();
 
         dates.forEach((date) => {
             const items = [];
             let ok = true;
             const dayBase = Date.parse(`${date}T00:00:00Z`);
             channels.forEach((ch) => {
-                if (!ok) return;
+                if (!ok || !ch.days[date]) return;
                 const role = roles[ch.suffix];
                 const len = 1440 / ch.days[date].length; // this day's interval length (a meter can change it)
                 let freeLeft = exp && exp.freeKwhPerDay ? exp.freeKwhPerDay : 0;
@@ -358,7 +400,9 @@
                         item.perKwh = (wholesale + network + adder) * 1.1;
                         if (role === 'general') summary.generalKwh += kwh; else summary.controlledKwh += kwh;
                         summary.wholesaleCents += item.wholesale * kwh;
-                        if (role === 'general' && demandWindow && Amber.windowMatches(demandWindow, parts)) item.tariffInformation = { demandWindow: true };
+                        if (role === 'general' && demandWindows.length && demandWindows.some((dw) => Amber.windowMatches(dw, parts))) {
+                            item.tariffInformation = { demandWindow: true };
+                        }
                     }
                     item.cost = item.perKwh * kwh;
                     items.push(item);

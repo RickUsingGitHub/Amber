@@ -48,25 +48,10 @@
         }
         // An imported household is only its readings, so it goes too.
         app.saveLocalSites([]);
-        state.cachedChannelData = null;
-        state.cachedAllChannelData = null;
-        state.lastResultDataPayload = null;
-        state.monthly = null;
-        state.dailySummaries = {};
-        state.lastFetchedStartDate = null;
-        state.lastFetchedEndDate = null;
-        state.lastFetchTimestamp = null;
-        state.batteryShift = null;
-        state.batteryDetect = null;
-        state.billData = null;
-        app.hideResults();
+        app.clearComparisonState();
         app.hideMessage();
-        $('calendar-container').innerHTML = '';
-        $('monthlySection').classList.add('hidden');
         app.populateSites(state.sites);
         app.syncConnectedUi();
-        app.updatePlanSavings();
-        app.renderBillCheck();
         app.updateCacheSummary();
         // Solar+? has no dates bar, and shows what it can still work from.
         if (state.activeTab === 'plan') {
@@ -91,15 +76,25 @@
             Object.keys(oldCustomPlans).forEach((stateCode) => {
                 if (!state.templates[stateCode]) return;
                 Object.keys(oldCustomPlans[stateCode]).forEach((planName) => {
-                    if (!app.isBuiltInPlan(stateCode, planName)) delete state.templates[stateCode][planName];
+                    if (app.isBuiltInPlan(stateCode, planName)) {
+                        // Restore the built-in template if an older import had shadowed it.
+                        state.templates[stateCode][planName] = JSON.parse(JSON.stringify(state.originalTemplates[stateCode][planName]));
+                    } else {
+                        delete state.templates[stateCode][planName];
+                    }
                 });
             });
+            const stateCode = $('stateSelector').value;
             const previouslySelected = $('planSelector').value;
-            app.updatePlanSelector($('stateSelector').value);
-            if (previouslySelected && !(state.templates[$('stateSelector').value] || {})[previouslySelected]) {
+            const wasRemoved = previouslySelected && !(state.templates[stateCode] || {})[previouslySelected];
+            if (wasRemoved) $('planSelector').value = '';
+            app.updatePlanSelector(stateCode);
+            if (wasRemoved) {
                 $('planSelector').value = '';
                 app.clearPlanInputs();
             }
+            if (state.cachedChannelData && state.lastFetchedStartDate && !state.fetching) app.recalculateAndShow(true);
+            else app.updatePlanSavings();
             showSettingsMessage('The plans you typed in were deleted.', 'text-green-600', 8000);
         });
         $('clearCacheBtn').addEventListener('click', clearSavedReadings);

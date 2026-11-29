@@ -37,10 +37,14 @@
         Object.keys(channelTotals || {}).forEach((id) => {
             const src = channelTotals[id];
             ct[id] = Amber.emptyChannel(src);
-            const items = (src.usageData || []).filter((item) => {
+            const rawItems = (src.usageData || []).filter((item) => {
                 const d = Amber.usageDateStr(item);
                 return d >= from && d <= to;
             });
+            // Bill checks always compare real metered usage, ignoring any Compare "What-If" overlay.
+            const items = o.billPeriod
+                ? rawItems.map((item) => (item.baseKwh != null ? Object.assign({}, item, { kwh: item.baseKwh }) : item))
+                : rawItems;
             items.forEach((item) => dataDays.add(Amber.usageDateStr(item)));
             Amber.processUsageData(items, ct, true);
         });
@@ -86,9 +90,13 @@
                 startDateStr: from, endDateStr: to, numDays: days, state: o.state, gstInclusive: true, amberRates: rates
             });
             out.otherTotal = plan.otherTotal;
-            out.otherTotalExGst = Amber.computePlanTotals(ct, o.planConfig, {
-                startDateStr: from, endDateStr: to, numDays: days, state: o.state, gstInclusive: false, amberRates: rates
-            }).otherTotal;
+            let exEnergy = 0;
+            Object.values(plan.channels || {}).forEach((c) => {
+                exEnergy += Amber.adjustForGst(c.totalOtherCost || 0, false, c.type === 'feedIn');
+            });
+            out.otherTotalExGst = exEnergy
+                + Amber.adjustForGst(plan.otherConnection || 0, false, false)
+                + Amber.adjustForGst((plan.otherDemand && plan.otherDemand.cost) || 0, false, false);
         }
         return out;
     };

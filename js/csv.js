@@ -28,9 +28,11 @@
                 const end = item.processedTime
                     ? new Date(Date.parse(item.nemTime.substring(0, 19) + 'Z') + 1000).toISOString().substring(0, 19)
                     : item.nemTime.substring(0, 19);
-                const kwh = Amber.absKwh(item.kwh);
+                // Export real metered readings even if a Compare "What-If" overlay is active.
+                const kwh = item.baseKwh != null ? item.baseKwh : Amber.absKwh(item.kwh);
+                const cost = item.cost != null && Number.isFinite(Number(item.cost)) ? item.cost : kwh * item.perKwh;
                 rows.push([end.replace('T', ' '), Amber.usageDateStr(item), channel.type, channel.identifier,
-                    item.perKwh, kwh, item.cost != null ? item.cost : kwh * item.perKwh,
+                    item.perKwh, kwh, cost,
                     item.duration || 30, item.quality || 'billable', item.renewables,
                     !!(item.tariffInformation && item.tariffInformation.demandWindow), 1].map(quote).join(','));
             });
@@ -43,26 +45,36 @@
     };
 
     Amber.generateDailySummariesCsv = function (dailySummaries, options) {
-        const otherDailyConnection = (parseFloat(options.otherDailyCents) || 0) / 100;
+        const gstInclusive = options.gstInclusive !== false;
+        const otherDailyConnection = Amber.adjustForGst((parseFloat(options.otherDailyCents) || 0) / 100, gstInclusive, false);
+        const sumChannels = (summary, field) => {
+            const list = Object.values((summary && summary.channels) || {});
+            if (!list.length) return Amber.adjustForGst(summary[field] || 0, gstInclusive, false);
+            return list.reduce((s, ch) => s + Amber.adjustForGst(ch[field] || 0, gstInclusive, ch.type === 'feedIn'), 0);
+        };
         let csvContent = 'Date,Total Usage (kWh),Total Feed-in (kWh),Amber Usage Cost ($),Amber Demand Cost ($),Amber Fixed Cost ($),Amber Total ($),Other Usage Cost ($),Other Demand Cost ($),Other Fixed Cost ($),Other Total ($),Estimated Intervals,Billable Intervals,Avg Renewables %\n';
         const sortedDates = Object.keys(dailySummaries).sort();
         sortedDates.forEach((dateStr) => {
             const summary = dailySummaries[dateStr];
             if (!summary) return;
-            const amberFixedDailyCost = Amber.amberFixedDaily(options.amberRates, dateStr);
-            const totalAmberCost = summary.amberCost + (summary.amberDemandCost || 0) + amberFixedDailyCost;
-            const totalOtherCost = summary.otherCost + (summary.otherDemandCost || 0) + otherDailyConnection;
+            const amberUsage = gstInclusive ? summary.amberCost : sumChannels(summary, 'amberCost');
+            const otherUsage = gstInclusive ? summary.otherCost : sumChannels(summary, 'otherCost');
+            const amberDemand = Amber.adjustForGst(summary.amberDemandCost || 0, gstInclusive, false);
+            const otherDemand = Amber.adjustForGst(summary.otherDemandCost || 0, gstInclusive, false);
+            const amberFixedDailyCost = Amber.adjustForGst(Amber.amberFixedDaily(options.amberRates, dateStr), gstInclusive, false);
+            const totalAmberCost = amberUsage + amberDemand + amberFixedDailyCost;
+            const totalOtherCost = otherUsage + otherDemand + otherDailyConnection;
             const avgRenew = summary.renewableKwh > 0 ? (summary.renewableWeighted / summary.renewableKwh) : '';
             csvContent += [
                 dateStr,
                 summary.totalInKwh.toFixed(3),
                 summary.totalOutKwh.toFixed(3),
-                summary.amberCost.toFixed(4),
-                (summary.amberDemandCost || 0).toFixed(4),
+                amberUsage.toFixed(4),
+                amberDemand.toFixed(4),
                 amberFixedDailyCost.toFixed(4),
                 totalAmberCost.toFixed(4),
-                summary.otherCost.toFixed(4),
-                (summary.otherDemandCost || 0).toFixed(4),
+                otherUsage.toFixed(4),
+                otherDemand.toFixed(4),
                 otherDailyConnection.toFixed(4),
                 totalOtherCost.toFixed(4),
                 summary.estimatedCount || 0,
@@ -82,7 +94,10 @@
                 cell.querySelectorAll('[data-compact-only], .help-btn, .help-bubble').forEach((el) => el.remove());
                 // A line break between two parts of a cell (an amount and its rate) becomes a space.
                 cell.querySelectorAll('div').forEach((el) => el.insertAdjacentText('beforebegin', ' '));
-                rowData.push('"' + cell.textContent.replace(/\s+/g, ' ').trim().replace(/"/g, '""') + '"');
+                let text = cell.textContent.replace(/\s+/g, ' ').trim();
+                // Neutralize spreadsheet formula prefixes (Amber.money uses U+2212 minus, so negatives are unaffected).
+                if (/^[=+\-@\t\r]/.test(text)) text = '\'' + text;
+                rowData.push('"' + text.replace(/"/g, '""') + '"');
             });
             csv.push(rowData.join(','));
         });

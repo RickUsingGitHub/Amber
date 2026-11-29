@@ -74,3 +74,52 @@ for (const minutes of [5, 30]) {
     assert.equal(A.fullIntervalCsv(second), A.fullIntervalCsv(channels));
 }
 console.log('ok: CSV restores 5/30-minute timestamps, midnight, DST, quality, renewables, demand and zero channels without drift');
+
+// Regression tests: fullIntervalCsv exports baseKwh (not What-If overlay), generateDailySummariesCsv honours gstInclusive,
+// and generateResultsTableCsv neutralizes spreadsheet formula prefixes.
+{
+    const wiChannels = { E1: A.emptyChannel({ identifier: 'E1', type: 'general' }) };
+    A.processUsageData([{
+        type: 'Usage', date: '2026-06-01', channelIdentifier: 'E1', channelType: 'general',
+        nemTime: '2026-06-01T01:00:00+10:00', duration: 30, kwh: 0.5, perKwh: 20, quality: 'billable'
+    }], wiChannels, true);
+    A.applyWhatIfLoads(wiChannels, { evKm: 10000, evCharge: 'overnight' }, 'NSW');
+    assert(wiChannels.E1.usageData[0].kwh > 0.5, 'What-If mutated live kwh');
+    const exported = A.parseAmberUsageCsv(A.fullIntervalCsv(wiChannels));
+    near(exported.byDate['2026-06-01'][0].kwh, 0.5);
+
+    const dailyMap = {
+        '2026-06-01': {
+            totalInKwh: 10, totalOutKwh: 2, amberCost: 1.7, otherCost: 3.1,
+            channels: {
+                E1: { type: 'general', kwh: 10, amberCost: 2.2, otherCost: 3.3 },
+                B1: { type: 'feedIn', kwh: 2, amberCost: -0.5, otherCost: -0.2 }
+            }
+        }
+    };
+    let csvInc = '';
+    let csvEx = '';
+    A.downloadCSV = (v) => { csvInc = v; };
+    A.generateDailySummariesCsv(dailyMap, { amberRates: { connectionCents: 110, subscriptionCents: 110, demandCents: 0 }, otherDailyCents: 110, gstInclusive: true });
+    A.downloadCSV = (v) => { csvEx = v; };
+    A.generateDailySummariesCsv(dailyMap, { amberRates: { connectionCents: 110, subscriptionCents: 110, demandCents: 0 }, otherDailyCents: 110, gstInclusive: false });
+    const rowInc = csvInc.trim().split('\n')[1].split(',').map(Number);
+    const rowEx = csvEx.trim().split('\n')[1].split(',').map(Number);
+    // Amber total inc GST = 2.2 - 0.5 + 1.1 + 1.1 = 3.9; ex GST = 2.2/1.1 - 0.5 + 1.0 + 1.0 = 3.5 (feed-in stays -0.5)
+    near(rowInc[6], 3.9);
+    near(rowEx[6], 3.5);
+    // Other total inc GST = 3.3 - 0.2 + 1.1 = 4.2; ex GST = 3.3/1.1 - 0.2 + 1.0 = 3.8
+    near(rowInc[10], 4.2);
+    near(rowEx[10], 3.8);
+
+    let tblCsv = '';
+    A.downloadCSV = (v) => { tblCsv = v; };
+    const fakeCell = (t) => ({ cloneNode: () => ({ textContent: t, querySelectorAll: () => [] }) });
+    const fakeRow = (cells) => ({ querySelectorAll: () => cells.map(fakeCell) });
+    const fakeTable = { querySelectorAll: () => [fakeRow(['Channel', 'Plan']), fakeRow(['=CMD()', '+HYPERLINK("x")']), fakeRow(['-12.50', '@bad'])] };
+    A.generateResultsTableCsv(fakeTable, '2026-06-01', '2026-06-01');
+    const lines = tblCsv.trim().split('\n');
+    assert(lines[1].includes('"\'=CMD()"') && lines[1].includes('"\'+HYPERLINK'), `formula prefixes neutralized (${lines[1]})`);
+    assert(lines[2].includes('"\'@bad"'), `@ prefix neutralized (${lines[2]})`);
+}
+console.log('ok: CSV baseKwh, ex-GST daily summaries and formula-injection neutralization');

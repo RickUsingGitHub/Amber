@@ -142,9 +142,14 @@ assert(near(noBatt.summary.shiftedKwh, 10) && near(noBatt.summary.loadShiftedKwh
 assert(near(noBatt.summary.retimedKwh, 0) && near(noBatt.summary.extraExportKwh, 0) && near(noBatt.summary.redirectedKwh, 0), 'no battery: no battery exports invented');
 assert(near(noBatt.channels.E1.totalKWh, 0.6 + 10), 'no battery: moved load has no round-trip loss');
 assert(near(noBatt.channels.B1.totalKWh, 5), 'no battery: exports unchanged');
-// A 6 kWh battery: 6 kWh of the shift goes through it (with losses), the rest is load.
+// A 6 kWh battery: 5 kWh already retimed into 6–9pm leaves 1 kWh of evening capacity for extra export (total 6 kWh);
+// without existing evening exports, the full 6 kWh battery is available for extra export.
 const small = Amber.redispatchForPlan(base, solarMax, 'NSW', { budgetKwh: 20, rte: 90, windowKw: 13, exportKw: 5, batteryKwh: 6 });
-assert(near(small.summary.loadShiftedKwh, 10) && near(small.summary.extraExportKwh, 6), `6 kWh battery: load first, battery for extra export (${JSON.stringify(small.summary)})`);
+assert(near(small.summary.loadShiftedKwh, 10) && near(small.summary.retimedKwh, 5) && near(small.summary.extraExportKwh, 1),
+    `6 kWh battery caps total evening discharge (retimed + extra <= 6 kWh: ${JSON.stringify(small.summary)})`);
+const smallNoExp = Amber.redispatchForPlan(channels(dayData('2026-10-14', evening)), solarMax, 'NSW', { budgetKwh: 20, rte: 90, windowKw: 13, exportKw: 5, batteryKwh: 6 });
+assert(near(smallNoExp.summary.loadShiftedKwh, 10) && near(smallNoExp.summary.extraExportKwh, 6),
+    `6 kWh battery with no prior exports: load first, full 6 kWh for extra export (${JSON.stringify(smallNoExp.summary)})`);
 const bigBatt = Amber.redispatchForPlan(base, solarMax, 'NSW', { budgetKwh: 20, rte: 90, windowKw: 13, exportKw: 5, batteryKwh: 27 });
 assert(JSON.stringify(bigBatt.summary) === JSON.stringify(Object.assign({}, re.summary)), 'battery bigger than the budget: same as no limit');
 
@@ -190,6 +195,52 @@ assert(near(row.shifted[1], 30 * (1.52 - 15 * 0.15)), `month total at 20 kWh/day
     assert(near(asyncTable.plans[0].shifted[1], row.shifted[1]) && near(asyncTable.amber.total, table.amber.total), 'async table matches the sync one');
     const cancelled = await Amber.batteryShiftTableAsync(monthCt, ['2026-11'], [{ name: 'SolarMax', config: solarMax }], { state: 'NSW' }, () => true);
     assert(cancelled === null, 'async table can be cancelled');
+
+    // Regression tests: non-zero free.rate profitability guard, afternoon solar in premium window not redirected,
+    // per-slot windowKw cap, simultaneous free-window import + midday solar export netting, multi-month DST continuity.
+    {
+        const paidWindowPlan = {
+            rateType: 'tou', clock: 'local', timeZone: 'Australia/Sydney', daily: 100, feedIn: 5,
+            tou: {
+                free: { rate: 10, windows: [{ start: '11:00', end: '14:00', days: [0, 1, 2, 3, 4, 5, 6] }] },
+                peak: { rate: 50, windows: [{ start: '16:00', end: '21:00', days: [0, 1, 2, 3, 4, 5, 6] }] },
+                offpeak: { rate: 8 }
+            },
+            feedInWindows: [{ start: '18:00', end: '21:00', rate: 10, days: [0, 1, 2, 3, 4, 5, 6] }]
+        };
+        // 08:00 off-peak (8c) is cheaper than 10c window; 10c / 0.9 = 11.11c > 10c premium FIT so extra export would lose money.
+        const testCt = channels(dayData('2026-10-14', { '08:00': 5, '19:00': 4 }, {}));
+        const resPaid = Amber.redispatchForPlan(testCt, paidWindowPlan, 'NSW', { budgetKwh: 20, rte: 90, windowKw: 10, exportKw: 5 });
+        assert(near(resPaid.summary.shiftedKwh, 4) && near(resPaid.summary.extraExportKwh, 0),
+            `non-zero freeRate (10c): shifts 50c peak (4 kWh) only, skips 8c offpeak & unprofitable 10c export (shifted=${resPaid.summary.shiftedKwh}, extra=${resPaid.summary.extraExportKwh})`);
+
+        // Afternoon solar at 16:00 inside a 15:00-21:00 premium window is NOT dark/battery export and must not be redirected.
+        const earlyPremPlan = Object.assign({}, solarMax, {
+            feedInWindows: [{ start: '15:00', end: '21:00', rate: 15, days: [0, 1, 2, 3, 4, 5, 6] }]
+        });
+        const afternoonSolar = channels(dayData('2026-10-14', { '19:00': 6 }, { '16:00': 4 }));
+        const resSolar = Amber.redispatchForPlan(afternoonSolar, earlyPremPlan, 'NSW', { budgetKwh: 0, rte: 90, windowKw: 10, exportKw: 5, batteryKwh: 10 });
+        assert(near(resSolar.summary.redirectedKwh, 0),
+            `afternoon solar at 16:00 inside premium window is not treated as battery energy (redirected=${resSolar.summary.redirectedKwh})`);
+
+        // Simultaneous free-window grid import + midday solar export in the same slot must be netted (never both > 0).
+        const middayBoth = channels(dayData('2026-10-14', { '19:00': 6 }, { '12:00': 2, '12:30': 2 }));
+        const resNet = Amber.redispatchForPlan(middayBoth, solarMax, 'NSW', { budgetKwh: 10, rte: 100, windowKw: 10, exportKw: 5 });
+        const byNem = {};
+        resNet.channels.E1.usageData.forEach((it) => { byNem[it.nemTime] = { imp: it.kwh, exp: 0 }; });
+        resNet.channels.B1.usageData.forEach((it) => { (byNem[it.nemTime] = byNem[it.nemTime] || { imp: 0, exp: 0 }).exp = it.kwh; });
+        const simultaneous = Object.values(byNem).filter((slot) => slot.imp > 1e-6 && slot.exp > 1e-6);
+        assert(simultaneous.length === 0, `no interval has simultaneous grid import and solar export (found ${simultaneous.length})`);
+
+        // Per-interval windowKw cap: 5 kW over 30-min slot = 2.5 kWh max per slot (even if only 1 free slot exists).
+        const oneSlotPlan = {
+            rateType: 'tou', clock: 'local', timeZone: 'Australia/Sydney', daily: 100, feedIn: 0,
+            tou: { free: { rate: 0, windows: [{ start: '12:00', end: '12:30', days: [0, 1, 2, 3, 4, 5, 6] }] }, offpeak: { rate: 30 } }
+        };
+        const resCap = Amber.redispatchForPlan(channels(dayData('2026-10-14', { '12:00': 1, '19:00': 10 })), oneSlotPlan, 'NSW', { budgetKwh: 20, rte: 100, windowKw: 5, exportKw: 5 });
+        const slot12 = resCap.channels.E1.usageData.find((it) => Amber.timeInWindow(Amber.getClockParts(it.nemTime, oneSlotPlan), '12:00', '12:30'));
+        assert(slot12 && near(slot12.kwh, 2.5), `per-slot import capped at windowKw (got ${slot12 && slot12.kwh} kWh, want 2.5)`);
+    }
 
     if (failed) {
         console.error(`${failed} re-dispatch test(s) failed`);

@@ -37,25 +37,28 @@
     };
 
     Amber.billRatesAreExGst = function (text) {
-        return /\(\s*excl(?:uding)?\s*GST/i.test(text) || /Totals\s*\(\s*excl/i.test(text);
+        return /\(\s*excl(?:uding)?\s*GST/i.test(text)
+            || /Totals\s*\(\s*excl/i.test(text)
+            || (/GST\s*-?\s*10%\s+\$/i.test(text) && /CHARGES TOTAL/i.test(text));
     };
 
-    Amber.inferBillDays = function (text) {
+    function isoDayCount(start, end) {
+        if (!start || !end) return null;
+        const a = Date.parse(`${start}T00:00:00Z`);
+        const b = Date.parse(`${end}T00:00:00Z`);
+        if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return null;
+        return Math.round((b - a) / 86400000) + 1;
+    }
+
+    Amber.inferBillDays = function (text, fileName) {
         const period = text.match(/Billing Period:\s*(\d+)\s*days/i);
         if (period) return parseInt(period[1], 10);
         const supply = text.match(/Network Daily Supply Charges\s+(\d+)\s*days/i);
         if (supply) return parseInt(supply[1], 10);
-        const range = text.match(/(\d{1,2}\/\d{1,2}\/\d{4})\s*-+\s*(\d{1,2}\/\d{1,2}\/\d{4})/);
-        if (range) {
-            const parseAu = (s) => {
-                const [d, m, y] = s.split('/').map((x) => parseInt(x, 10));
-                return new Date(y, m - 1, d);
-            };
-            const a = parseAu(range[1]);
-            const b = parseAu(range[2]);
-            if (!Number.isNaN(a.getTime()) && !Number.isNaN(b.getTime())) {
-                return Math.round((b - a) / 86400000) + 1;
-            }
+        const parsedPeriod = Amber.parseBillPeriod(text, fileName);
+        if (parsedPeriod && parsedPeriod.start && parsedPeriod.end) {
+            const count = isoDayCount(parsedPeriod.start, parsedPeriod.end);
+            if (count) return count;
         }
         const anyDays = text.match(/\b(\d{1,2})\s+days\b/i);
         if (anyDays) return parseInt(anyDays[1], 10);
@@ -67,9 +70,38 @@
         return roundCents(dollars * (exGst ? 1.1 : 1) * 100);
     }
 
+    function lastMatch(re, text) {
+        let last = null;
+        let m;
+        while ((m = re.exec(text))) last = m;
+        return last;
+    }
+
     Amber.parseConnectionDollarsPerDay = function (text) {
-        const daily = text.match(/Network\s*-\s*Daily[\s\S]{0,90}?\b(\d{1,2})\s+([\d.]+)\s*\$/);
-        const metering = text.match(/Metering Charge[\s\S]{0,90}?\b(\d{1,2})\s+([\d.]+)\s*\$/);
+        // Prefer the NETWORK DAILY SUPPLY CHARGES table so controlled-load daily charges are
+        // included and bills spanning 1 July pick the latest financial year's daily rates.
+        const secStart = text.search(/NETWORK DAILY SUPPLY CHARGES/i);
+        if (secStart >= 0) {
+            const secEndRel = text.substring(secStart).search(/Daily Supply Totals|AMBER FEES|CHARGES TOTAL/i);
+            const section = text.substring(secStart, secEndRel >= 0 ? secStart + secEndRel : secStart + 1200);
+            const rowRe = /(\d{1,2}\s+[A-Za-z]{3,9}\s*-\s*\d{1,2}\s+[A-Za-z]{3,9})\s+(\d{1,2})\s+([\d.]+)\s*\$/gi;
+            const bySpan = Object.create(null);
+            const spanOrder = [];
+            let m;
+            while ((m = rowRe.exec(section))) {
+                const spanKey = m[1].replace(/\s+/g, ' ').trim().toLowerCase();
+                const rate = toNumber(m[3]);
+                if (rate == null) continue;
+                if (!bySpan[spanKey]) {
+                    bySpan[spanKey] = 0;
+                    spanOrder.push(spanKey);
+                }
+                bySpan[spanKey] += rate;
+            }
+            if (spanOrder.length) return bySpan[spanOrder[spanOrder.length - 1]];
+        }
+        const daily = lastMatch(/Network\s*-\s*Daily[\s\S]{0,90}?\b(\d{1,2})\s+([\d.]+)\s*\$/gi, text);
+        const metering = lastMatch(/Metering Charge[\s\S]{0,90}?\b(\d{1,2})\s+([\d.]+)\s*\$/gi, text);
         if (daily && metering) {
             const a = toNumber(daily[2]);
             const b = toNumber(metering[2]);
@@ -81,7 +113,7 @@
     };
 
     Amber.parseSubscriptionDollarsPerDay = function (text, days) {
-        const detailed = text.match(/Amber Monthly Subscription[\s\S]{0,90}?\b(\d{1,2})\s+([\d.]+)\s*\$([\d.]+)/i);
+        const detailed = lastMatch(/Amber Monthly Subscription[\s\S]{0,90}?\b(\d{1,2})\s+([\d.]+)\s*\$([\d.]+)/gi, text);
         if (detailed) {
             const rate = toNumber(detailed[2]);
             if (rate != null && rate < 20) return rate;
@@ -96,26 +128,52 @@
         return null;
     };
 
-    Amber.parseDemandDollarsPerKwDay = function (text, days) {
-        const row = text.match(/Network\s*-\s*Peak Demand[\s\S]{0,120}?([\d.]+)\s*kW\s+([\d.]+)\s*\$\s*\/\s*kW\s*\/\s*Day\s*\$?\s*([\d.]+)/i);
-        if (!row) return null;
-        const kw = toNumber(row[1]);
-        const price = toNumber(row[2]);
-        const cost = toNumber(row[3]);
-        if (price == null) return null;
-        if (kw && cost != null && days) {
+    const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+
+    function spanDaysForYear(d1, mon1, d2, mon2, refYear) {
+        const m1 = MONTHS[String(mon1 || '').substring(0, 3).toLowerCase()];
+        const m2 = MONTHS[String(mon2 || '').substring(0, 3).toLowerCase()];
+        if (!m1 || !m2) return null;
+        const y2 = refYear || 2026;
+        const y1 = m1 > m2 ? y2 - 1 : y2;
+        const pad2 = (n) => String(n).padStart(2, '0');
+        return isoDayCount(`${y1}-${pad2(m1)}-${pad2(+d1)}`, `${y2}-${pad2(m2)}-${pad2(+d2)}`);
+    }
+
+    function parseDemandRows(text, period) {
+        const refYear = (period && period.end && parseInt(period.end.substring(0, 4), 10))
+            || (period && period.start && parseInt(period.start.substring(0, 4), 10))
+            || null;
+        const re = /Network\s*-\s*Peak Demand(?:\s+(\d{1,2})\s+([A-Za-z]{3,9})\s*-\s*(\d{1,2})\s+([A-Za-z]{3,9}))?[\s\S]{0,80}?([\d.]+)\s*kW\s+([\d.]+)\s*\$\s*\/\s*kW\s*\/\s*Day\s*\$?\s*([\d,.]+)/gi;
+        const rows = [];
+        let m;
+        while ((m = re.exec(text))) {
+            const kw = toNumber(m[5]);
+            const price = toNumber(m[6]);
+            const cost = toNumber(m[7]);
+            const rowDays = (m[1] && m[2] && m[3] && m[4]) ? spanDaysForYear(m[1], m[2], m[3], m[4], refYear) : null;
+            if (price != null) rows.push({ kw, price, cost, rowDays });
+        }
+        return rows;
+    }
+
+    Amber.parseDemandDollarsPerKwDay = function (text, days, period) {
+        const rows = parseDemandRows(text, period);
+        if (!rows.length) return null;
+        const row = rows[rows.length - 1];
+        const useDays = row.rowDays || days;
+        const { kw, price, cost } = row;
+        if (kw && cost != null && useDays) {
             const asPeriod = Math.abs(kw * price - cost);
-            const asDaily = Math.abs(kw * price * days - cost);
+            const asDaily = Math.abs(kw * price * useDays - cost);
             if (asPeriod <= asDaily && asPeriod / Math.max(cost, 0.01) < 0.05) {
-                return price / days;
+                return price / useDays;
             }
             if (asDaily / Math.max(cost, 0.01) < 0.05) return price;
         }
-        if (days && price > 2) return price / days;
+        if (useDays && price > 2) return price / useDays;
         return price;
     };
-
-    const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
 
     /** "01/07/2026", "1/7/26", "1 Jul 2026", "01 July 2026" -> "2026-07-01". */
     function auDateToIso(s) {
@@ -146,36 +204,37 @@
     Amber.parseBillPeriod = function (rawText, fileName) {
         const text = String(rawText || '').replace(/(\d)\s*\/\s*(?=\d)/g, '$1/');
         const range = new RegExp(`${DATE_RE}\\s*(?:-+|to)\\s*${DATE_RE}`, 'i');
+        const yearEndRe = /(\d{1,2})\s+([A-Za-z]{3,9})\s*(?:-+|to)\s*(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})/i;
         const ok = (start, end) => start && end && end >= start ? { start, end } : null;
         // Two dates separated only by spaces (the dash may have been an unreadable glyph):
-        // accept when 1–120 days apart.
+        // accept when 2–121 days apart.
         const spaced = new RegExp(`${DATE_RE}\\s+${DATE_RE}`, 'i');
         const plausible = (m) => {
             if (!m) return null;
             const r = ok(auDateToIso(m[1]), auDateToIso(m[2]));
             if (!r) return null;
-            const days = Amber.inclusiveDayCount ? Amber.inclusiveDayCount(r.start, r.end) : 2;
+            const days = isoDayCount(r.start, r.end);
+            return days >= 2 && days <= 121 ? r : null;
+        };
+        const parseYearEnd = (str) => {
+            const m = str.match(yearEndRe);
+            if (!m) return null;
+            const endIso = auDateToIso(`${m[3]} ${m[4]} ${m[5]}`);
+            let startIso = auDateToIso(`${m[1]} ${m[2]} ${m[5]}`);
+            if (startIso && endIso && startIso > endIso) startIso = auDateToIso(`${m[1]} ${m[2]} ${+m[5] - 1}`);
+            const r = ok(startIso, endIso);
+            const days = r && isoDayCount(r.start, r.end);
             return days >= 2 && days <= 121 ? r : null;
         };
         const labelled = (label) => {
             const at = text.match(new RegExp(`${label}[\\s\\S]{0,160}`, 'i'));
-            return at ? (plausible(at[0].match(range)) || plausible(at[0].match(spaced))) : null;
+            return at ? (plausible(at[0].match(range)) || parseYearEnd(at[0]) || plausible(at[0].match(spaced))) : null;
         };
         let found = labelled('Time\\s*period') || labelled('Bill(?:ing)?\\s*Period')
-            || plausible(text.match(range)) || plausible(text.match(spaced));
+            || plausible(text.match(range)) || parseYearEnd(text) || plausible(text.match(spaced));
         if (found) return found;
-        let m;
 
-        m = text.match(/(\d{1,2})\s+([A-Za-z]{3,9})\s*(?:-+|to)\s*(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})/i);
-        if (m) {
-            const endIso = auDateToIso(`${m[3]} ${m[4]} ${m[5]}`);
-            let startIso = auDateToIso(`${m[1]} ${m[2]} ${m[5]}`);
-            if (startIso && endIso && startIso > endIso) startIso = auDateToIso(`${m[1]} ${m[2]} ${+m[5] - 1}`);
-            found = ok(startIso, endIso);
-            if (found) return found;
-        }
-
-        m = String(fileName || '').match(/(20\d{2})(\d{2})(\d{2})\D{0,3}(20\d{2})(\d{2})(\d{2})/);
+        const m = String(fileName || '').match(/(20\d{2})(\d{2})(\d{2})\D{0,3}(20\d{2})(\d{2})(\d{2})/);
         if (m) {
             found = ok(`${m[1]}-${m[2]}-${m[3]}`, `${m[4]}-${m[5]}-${m[6]}`);
             if (found) { found.fromFileName = true; return found; }
@@ -188,36 +247,56 @@
         return m ? toNumber(m[1]) : null;
     }
 
+    function signedMoney(re, text) {
+        const m = text.match(re);
+        if (!m) return null;
+        const val = toNumber(m[3]);
+        if (val == null) return null;
+        return (m[1] || m[2]) ? -val : val;
+    }
+
     /**
      * Bill line items for the bill check. Amounts are as printed on the bill (ex GST in the
      * charges summary); null when a line isn't found.
      */
     Amber.parseBillCheck = function (text, fileName) {
         const period = Amber.parseBillPeriod(text, fileName);
-        const usage = text.match(/\bUsage\s+([\d,]+(?:\.\d+)?)\s*kWh\s+[\d.]+\s*\$\s*\/\s*kWh\s+\$\s*([\d,]+(?:\.\d+)?)/i);
-        const demandRow = text.match(/Network\s*-\s*Peak Demand[\s\S]{0,120}?([\d.]+)\s*kW\s+[\d.]+\s*\$\s*\/\s*kW\s*\/\s*Day\s*\$?\s*([\d,.]+)/i);
+        const usage = text.match(/\bUsage\s+([\d,]+(?:\.\d+)?)\s*kWh\s+(-?[\d.]+)\s*\$\s*\/\s*kWh\s+(-)?\$\s*(-)?([\d,]+(?:\.\d+)?)/i);
+        const demandRows = parseDemandRows(text, period);
+        const demandKw = demandRows.length ? Math.max(...demandRows.map((r) => r.kw).filter((v) => v != null)) : null;
+        const demandTotal = money(/Demand Totals\s*\(excl GST\):\s*\$\s*([\d,.]+)/i, text)
+            ?? money(/Network Demand Charges\s+\$\s*([\d,.]+)/i, text)
+            ?? (demandRows.length ? demandRows.reduce((s, r) => s + (r.cost || 0), 0) : null);
         const exportCredits = Amber.parseExportCredits(text);
-        const feedIn = text.match(/(?:Feed[- ]?in|Solar Export|Export(?:ed)?(?: Energy)?|Credits?)[^\n$]{0,60}?([\d,]+(?:\.\d+)?)\s*kWh[^\n$]{0,60}?(-)?\s*\$\s*(-)?\s*\(?([\d,]+(?:\.\d+)?)\)?/i);
+        const feedIn = text.match(/(?:Feed[- ]?in|Solar Export(?:s)?|Export(?!\s+Charge)(?:ed)?(?: Energy)?|Credits?)[^\n$]{0,60}?([\d,]+(?:\.\d+)?)\s*kWh[^\n$]{0,60}?(?:(-)?[\d.]+\s*\$\s*\/\s*kWh\s+)?(-)?\s*\$\s*(-)?\s*\(?([\d,]+(?:\.\d+)?)\)?/i);
+        const usageVal = usage ? toNumber(usage[5]) : null;
+        const usageCost = usage ? (usageVal != null && (usage[3] || usage[4]) ? -usageVal : usageVal)
+            : signedMoney(/Usage Totals\s*\(excl GST\):\s*(-)?\$\s*(-)?([\d,.]+)/i, text);
+        let fallbackFeedInCredit = null;
+        if (feedIn) {
+            const v = toNumber(feedIn[5]);
+            fallbackFeedInCredit = v != null ? (feedIn[2] ? -v : v) : null;
+        }
         const check = {
             start: period.start,
             end: period.end,
             periodFromFileName: !!period.fromFileName,
             usageKwh: usage ? toNumber(usage[1]) : null,
-            usageCost: usage ? toNumber(usage[2]) : money(/Usage Totals\s*\(excl GST\):\s*\$\s*([\d,.]+)/i, text),
-            demandKw: demandRow ? toNumber(demandRow[1]) : null,
-            demandCost: demandRow ? toNumber(demandRow[2]) : money(/Network Demand Charges\s+\$\s*([\d,.]+)/i, text),
+            usageCost,
+            demandKw: Number.isFinite(demandKw) ? demandKw : null,
+            demandCost: demandTotal,
             supplyCost: money(/Daily Supply Totals\s*\(excl GST\):\s*\$\s*([\d,.]+)/i, text)
                 ?? money(/Network Daily Supply Charges[^\n$]*\$\s*\/\s*Day\s+\$\s*([\d,.]+)/i, text),
             subscriptionCost: money(/Amber Fee Totals\s*\(excl GST\):\s*\$\s*([\d,.]+)/i, text)
                 ?? money(/Amber Monthly Subscription\s+\$\s*([\d,.]+)/i, text),
-            gst: money(/GST\s*-?\s*10%\s+\$\s*([\d,.]+)/i, text),
+            gst: signedMoney(/GST\s*-?\s*10%\s+(-)?\$\s*(-)?([\d,.]+)/i, text),
             otherCost: money(/Other Total\s*\(\s*excl GST\):?\s*\$\s*([\d,.]+)/i, text)
                 ?? money(/Other Charges\s+\$\s*([\d,.]+)/i, text),
             voucherCredit: money(/Voucher[s]? & Concession Totals\s*\(\s*excl GST\):?\s*\$\s*([\d,.]+)/i, text)
                 ?? money(/Vouchers & Concessions\s+\$\s*([\d,.]+)/i, text),
-            chargesTotal: money(/CHARGES TOTAL\s+\$\s*([\d,.]+)/i, text),
+            chargesTotal: signedMoney(/CHARGES TOTAL\s+(-)?\$\s*(-)?([\d,.]+)/i, text),
             feedInKwh: exportCredits ? exportCredits.exportKwh : (feedIn ? toNumber(feedIn[1]) : null),
-            feedInCredit: exportCredits ? exportCredits.credit : (feedIn ? toNumber(feedIn[4]) : null),
+            feedInCredit: exportCredits ? exportCredits.credit : fallbackFeedInCredit,
             exportRewardKwh: exportCredits ? exportCredits.rewardKwh : null,
             exportRewardCredit: exportCredits ? exportCredits.rewardCredit : null,
             exportRows: exportCredits ? exportCredits.rows : null
@@ -239,25 +318,27 @@
         if (start < 0) return null;
         const endRel = text.substring(start).search(/Export Totals/i);
         const section = text.substring(start, endRel >= 0 ? start + endRel + 60 : start + 1500);
-        const rowRe = /([A-Za-z][A-Za-z /&.'-]*?)\s+\d{1,2}\s+[A-Za-z]{3,9}\s*-\s*\d{1,2}\s+[A-Za-z]{3,9}\s+([\d,]+(?:\.\d+)?)\s*kWh\s+([\d.]+)\s+-?\$\s*([\d,]+(?:\.\d+)?)/gi;
+        const rowRe = /([A-Za-z][A-Za-z /&.'-]*?)\s+\d{1,2}\s+[A-Za-z]{3,9}\s*-\s*\d{1,2}\s+[A-Za-z]{3,9}\s+([\d,]+(?:\.\d+)?)\s*kWh\s+(-?[\d.]+)\s+(-)?\$\s*(-)?([\d,]+(?:\.\d+)?)/gi;
         const rows = [];
         let m;
         while ((m = rowRe.exec(section))) {
-            rows.push({ label: m[1].replace(/^(Charge Description|Dates|Amount|Rate|Credit|\(\$\/kWh\)|\s)+/i, '').trim(), kwh: toNumber(m[2]), rate: toNumber(m[3]), credit: toNumber(m[4]) });
+            const val = toNumber(m[6]);
+            const credit = val != null && (m[4] || m[5]) ? -val : val;
+            rows.push({ label: m[1].replace(/^(Charge Description|Dates|Amount|Rate|Credit|\(\$\/kWh\)|\s)+/i, '').trim(), kwh: toNumber(m[2]), rate: toNumber(m[3]), credit });
         }
         if (!rows.length) return null;
-        const reward = rows.find((r) => /reward/i.test(r.label));
-        // Exported kWh: the credits summary "Solar Exports N kWh" line, else the largest
-        // non-reward row (e.g. "Solar Exports" or "Wholesale Export Credit/Charge").
+        const rewardRows = rows.filter((r) => /reward/i.test(r.label));
+        const mainRows = rows.filter((r) => !/reward/i.test(r.label));
+        // Exported kWh: the credits summary "Solar Exports N kWh" line, else the sum of
+        // non-reward rows (handles split-period / multi-register export tables).
         const summary = text.match(/Solar Exports\s+([\d,]+(?:\.\d+)?)\s*kWh/i);
-        const main = rows.filter((r) => r !== reward).sort((a, b) => b.kwh - a.kwh)[0];
-        const total = section.match(/Export Totals\s*\(excl GST\):?\s*\$\s*([\d,.]+)/i);
+        const total = signedMoney(/Export Totals\s*\(excl GST\):?\s*(-)?\$\s*(-)?([\d,.]+)/i, section);
         return {
             rows,
-            exportKwh: summary ? toNumber(summary[1]) : (main ? main.kwh : null),
-            credit: total ? toNumber(total[1]) : rows.reduce((s, r) => s + r.credit, 0),
-            rewardKwh: reward ? reward.kwh : null,
-            rewardCredit: reward ? reward.credit : null
+            exportKwh: summary ? toNumber(summary[1]) : (mainRows.length ? mainRows.reduce((s, r) => s + r.kwh, 0) : null),
+            credit: total != null ? total : rows.reduce((s, r) => s + r.credit, 0),
+            rewardKwh: rewardRows.length ? rewardRows.reduce((s, r) => s + r.kwh, 0) : null,
+            rewardCredit: rewardRows.length ? rewardRows.reduce((s, r) => s + r.credit, 0) : null
         };
     };
 
@@ -295,11 +376,12 @@
 
     Amber.parseAmberBillText = function (raw, fileName) {
         const text = Amber.normalizeBillText(raw);
-        const days = Amber.inferBillDays(text);
+        const check = Amber.parseBillCheck(text, fileName);
+        const days = Amber.inferBillDays(text, fileName);
         const exGst = Amber.billRatesAreExGst(text);
         const connectionDay = Amber.parseConnectionDollarsPerDay(text);
         const subscriptionDay = Amber.parseSubscriptionDollarsPerDay(text, days);
-        const demandDay = Amber.parseDemandDollarsPerKwDay(text, days);
+        const demandDay = Amber.parseDemandDollarsPerKwDay(text, days, check);
         const found = [];
         const connectionCents = dollarsToIncGstCents(connectionDay, exGst);
         const subscriptionCents = dollarsToIncGstCents(subscriptionDay, exGst);
@@ -308,7 +390,7 @@
         if (subscriptionCents != null) found.push('subscription');
         if (demandCents != null) found.push('demand');
         return {
-            check: Amber.parseBillCheck(text, fileName),
+            check,
             days,
             exGst,
             connectionCents,

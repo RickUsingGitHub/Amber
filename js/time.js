@@ -258,7 +258,8 @@
     Amber.timeInWindow = function (parts, startHHMM, endHHMM) {
         if (!startHHMM || !endHHMM) return false;
         const startTime = hhmmValue(startHHMM);
-        const endTime = hhmmValue(endHHMM);
+        const rawEnd = hhmmValue(endHHMM);
+        const endTime = rawEnd === 2359 ? 2400 : rawEnd;
         const time = parts.timeValue;
         if (startTime > endTime) return time >= startTime || time < endTime;
         return time >= startTime && time < endTime;

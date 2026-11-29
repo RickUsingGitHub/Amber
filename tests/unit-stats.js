@@ -38,6 +38,33 @@ assert(Math.abs(ms.eveningImportKwh - 2.5) < 1e-9, 'evening 4-9 pm import (10 ha
 // Old overnight/Tesla code is gone
 assert(typeof Amber.parseTeslaCsv === 'undefined' && typeof Amber.sunTimes === 'undefined', 'overnight/Tesla code removed');
 
+// Regression tests: default opts guard, controlledLoad inclusion, What-If baseKwh, and settled EA029 export pricing.
+{
+    const noOpts = Amber.moreStats(ct);
+    assert(noOpts && Math.abs(noOpts.importKwh - 12) < 1e-9, 'moreStats works without opts');
+
+    const withCl = {
+        E1: Amber.emptyChannel({ identifier: 'E1', type: 'general' }),
+        CL1: Amber.emptyChannel({ identifier: 'CL1', type: 'controlledLoad' }),
+        B1: Amber.emptyChannel({ identifier: 'B1', type: 'feedIn', tariff: 'EA029' })
+    };
+    Amber.processUsageData([
+        { nemTime: '2026-07-01T12:00:00+10:00', date: '2026-07-01', kwh: 2, perKwh: 20, duration: 30, channelIdentifier: 'E1' },
+        { nemTime: '2026-07-01T02:00:00+10:00', date: '2026-07-01', kwh: 3, perKwh: 15, duration: 30, channelIdentifier: 'CL1' },
+        // Midday export with embedded 1.232c EA029 charge: raw perKwh = +0.232 (appears negative), settled = -1.0 c/kWh (earns 1c/kWh).
+        { nemTime: '2026-07-01T12:00:00+10:00', date: '2026-07-01', kwh: 4, perKwh: 0.232, duration: 30, channelIdentifier: 'B1' }
+    ], withCl, true);
+    Amber.applyAmberFeedInSettlement(withCl, { network: 'Ausgrid' }, 1);
+    // Simulate a What-If overlay mutating E1 kwh while keeping baseKwh = 2.
+    withCl.E1.usageData[0].baseKwh = 2;
+    withCl.E1.usageData[0].kwh = 10;
+    const st = Amber.moreStats(withCl, { timeZone: TZ, spikeCents: 50 });
+    assert(Math.abs(st.importKwh - 5) < 1e-9, `moreStats uses baseKwh and includes controlledLoad (got ${st.importKwh})`);
+    assert(Math.abs(st.avgImportCents - ((2 * 20 + 3 * 15) / 5)) < 1e-9, `avgImportCents includes controlledLoad (${st.avgImportCents})`);
+    assert(st.negExportKwh === 0 && Math.abs(st.avgExportCents - 1.0) < 1e-6,
+        `EA029 settled export is +1.0 c/kWh earned, not negative export (neg=${st.negExportKwh}, avg=${st.avgExportCents})`);
+}
+
 if (failed) {
     console.error(`${failed} stats test(s) failed`);
     process.exit(1);

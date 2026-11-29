@@ -36,24 +36,47 @@
         Amber._chartPluginsRegistered = true;
     };
 
-    function competitorTooltip(label, channelType, planConfig, state, dateStr) {
+    function competitorTooltip(label, channelType, planConfig, state, dateStr, nemIso) {
         if (!planConfig) return '';
-        const [hh, mm] = String(label).split(':');
-        const day = dateStr || '2026-07-06'; // a winter Monday when no day is selected
-        const nem = Amber.localWallToNemIso(day, parseInt(hh, 10), parseInt(mm, 10), zoneFor(state));
+        let nem = nemIso;
+        if (!nem) {
+            const clean = String(label).replace(/\*$/, '');
+            const [hh, mm] = clean.split(':');
+            const day = dateStr || '2026-07-06'; // a winter Monday when no day is selected
+            nem = Amber.localWallToNemIso(day, parseInt(hh, 10), parseInt(mm, 10), zoneFor(state));
+        }
         const dummy = { nemTime: nem, processedTime: true };
         const rate = Amber.otherRateForItem(dummy, channelType, planConfig, state);
         return `Other plan: ${rate.toFixed(2)} c/kWh`;
+    }
+
+    function representativeWeekday(startDate, endDate) {
+        if (!startDate || !endDate) return '2026-07-06';
+        const days = Amber.inclusiveDayCount(startDate, endDate);
+        const mid = Amber.addDays(startDate, Math.floor((days - 1) / 2));
+        for (let off = 0; off <= 3; off++) {
+            for (const dir of [0, 1, -1]) {
+                if (off === 0 && dir !== 0) continue;
+                const d = Amber.addDays(mid, off * dir);
+                if (d < startDate || d > endDate) continue;
+                const wd = new Date(`${d}T00:00:00Z`).getUTCDay();
+                if (wd >= 1 && wd <= 5) return d;
+            }
+        }
+        return mid;
     }
 
     function zoneFor(state) {
         return Amber.STATE_TIMEZONES[state] || 'Australia/Sydney';
     }
 
-    /** Add an interval's kWh (and price) into local-time slots. */
-    function accumulate(slots, item, slotMinutes, timeZone, dateFilter, withPrice) {
+    /** Add an interval's kWh (and duration-weighted price) into local-time slots. */
+    function accumulate(slots, item, slotMinutes, timeZone, dateFilter, withPrice, planConfig, state) {
         const kwh = Amber.absKwh(item.kwh);
         const price = parseFloat(item.perKwh) || 0;
+        const duration = parseFloat(item.duration) || 30;
+        const otherBuy = withPrice && planConfig ? Amber.otherRateForItem(item, 'general', planConfig, state) : null;
+        const otherSell = withPrice && planConfig ? Amber.otherRateForItem(item, 'feedIn', planConfig, state) : null;
         Amber.intervalLocalSlots(item, slotMinutes, timeZone).forEach((piece) => {
             if (dateFilter && piece.parts.dateStr !== dateFilter) return;
             const index = Math.floor((piece.parts.hours * 60 + piece.parts.minutes) / slotMinutes);
@@ -61,8 +84,11 @@
             if (!slot) return;
             slot.kwh += kwh * piece.fraction;
             if (withPrice) {
-                slot.price = (slot.price || 0) + price;
-                slot.count += 1;
+                const w = duration * piece.fraction;
+                slot.price = (slot.price || 0) + price * w;
+                slot.count += w;
+                if (otherBuy != null) slot.otherBuy = (slot.otherBuy || 0) + otherBuy * w;
+                if (otherSell != null) slot.otherSell = (slot.otherSell || 0) + otherSell * w;
             }
         });
     }
@@ -75,7 +101,7 @@
         return days.size;
     }
 
-    function makeTooltipCallbacks(planConfig, state, dateStr) {
+    function makeTooltipCallbacks(planConfig, state, dateStr, slotNems, avgOther) {
         return {
             label: function (context) {
                 if (context.parsed.y === null) return '';
@@ -86,9 +112,17 @@
             },
             afterBody: function (items) {
                 if (!items.length || !planConfig) return [];
+                const idx = items[0].dataIndex;
                 const label = items[0].label;
-                const extra = [competitorTooltip(label, 'general', planConfig, state, dateStr)];
-                extra.push(competitorTooltip(label, 'feedIn', planConfig, state, dateStr).replace('Other plan', 'Other plan, solar'));
+                if (avgOther && avgOther.buy[idx] != null && avgOther.sell[idx] != null) {
+                    return [
+                        `Other plan: ${avgOther.buy[idx].toFixed(2)} c/kWh`,
+                        `Other plan, solar: ${avgOther.sell[idx].toFixed(2)} c/kWh`
+                    ];
+                }
+                const nem = slotNems && slotNems[idx];
+                const extra = [competitorTooltip(label, 'general', planConfig, state, dateStr, nem)];
+                extra.push(competitorTooltip(label, 'feedIn', planConfig, state, dateStr, nem).replace('Other plan', 'Other plan, solar'));
                 return extra;
             }
         };
@@ -101,12 +135,12 @@
         const timeZone = zoneFor(options.state);
         // Average over days that actually have data (failed or missing days would dilute it).
         const numDays = daysWithData(generalChannel || feedInChannel) || options.numDays || 1;
-        const newSlots = (n) => Array.from({ length: n }, () => ({ kwh: 0, price: 0, count: 0 }));
+        const newSlots = (n) => Array.from({ length: n }, () => ({ kwh: 0, price: 0, count: 0, otherBuy: 0, otherSell: 0 }));
 
         const intervals = newSlots(48);
-        (generalChannel && generalChannel.usageData || []).forEach((item) => accumulate(intervals, item, 30, timeZone, null, true));
+        (generalChannel && generalChannel.usageData || []).forEach((item) => accumulate(intervals, item, 30, timeZone, null, true, options.planConfig, options.state));
         const feedInIntervals = newSlots(48);
-        (feedInChannel && feedInChannel.usageData || []).forEach((item) => accumulate(feedInIntervals, item, 30, timeZone, null, true));
+        (feedInChannel && feedInChannel.usageData || []).forEach((item) => accumulate(feedInIntervals, item, 30, timeZone, null, true, options.planConfig, options.state));
         const controlledLoadIntervals = newSlots(48);
         (controlledLoadChannel && controlledLoadChannel.usageData || []).forEach((item) => accumulate(controlledLoadIntervals, item, 30, timeZone, null, false));
 
@@ -120,8 +154,13 @@
         const avgUsageData = intervals.map((i) => numDays > 0 ? (i.kwh / numDays) * 2 : 0);
         const avgFeedInData = feedInIntervals.map((i) => numDays > 0 ? (-i.kwh / numDays) * 2 : 0);
         const avgControlledLoadData = controlledLoadIntervals.map((i) => numDays > 0 ? (i.kwh / numDays) * 2 : 0);
-        const avgPriceData = intervals.map((i) => i.count > 0 ? (i.price / i.count) : 0);
-        const avgFeedInPriceData = feedInIntervals.map((i) => i.count > 0 ? (-i.price / i.count) : 0);
+        const avgPriceData = intervals.map((i) => i.count > 0 ? (i.price / i.count) : null);
+        const avgFeedInPriceData = feedInIntervals.map((i) => i.count > 0 ? (-i.price / i.count) : null);
+        const avgOther = options.planConfig ? {
+            buy: intervals.map((i) => i.count > 0 ? (i.otherBuy / i.count) : null),
+            sell: intervals.map((i) => i.count > 0 ? (i.otherSell / i.count) : null)
+        } : null;
+        const refDay = representativeWeekday(options.startDate, options.endDate);
 
         const avgDailyGeneralKwh = (generalChannel && generalChannel.totalKWh || 0) / numDays;
         const avgDailyFeedInKwh = (feedInChannel && feedInChannel.totalKWh || 0) / numDays;
@@ -173,7 +212,8 @@
             backgroundColor: 'rgba(255, 99, 132, 0.2)',
             fill: false,
             yAxisID: 'yPrice',
-            order: 1
+            order: 1,
+            spanGaps: true
         });
         if (feedInChannel && (feedInChannel.totalKWh || 0) > 0) {
             chartDatasets.push({
@@ -184,7 +224,8 @@
                 backgroundColor: 'rgba(40, 167, 69, 0.2)',
                 fill: false,
                 yAxisID: 'yPrice',
-                order: 1
+                order: 1,
+                spanGaps: true
             });
         }
 
@@ -239,7 +280,7 @@
                     },
                     tooltip: {
                         position: 'cursor',
-                        callbacks: makeTooltipCallbacks(options.planConfig, options.state)
+                        callbacks: makeTooltipCallbacks(options.planConfig, options.state, refDay, null, avgOther)
                     },
                     zoom: {
                         zoom: {
@@ -260,29 +301,63 @@
         const feedInChannel = Amber.mergedChannelOfType(channelData, 'feedIn');
         const controlledLoadChannel = Amber.mergedChannelOfType(channelData, 'controlledLoad');
 
-        // Plot the local calendar day on a local-time axis (DST aware). Each reading is
-        // spread over its own length, so 30-minute data isn't drawn as 6x 5-minute spikes.
+        // Plot the exact UTC 5-minute timeline of the local calendar day so 23h/25h DST transitions
+        // never drop an hour or merge the repeated 2am fall-back hour into 2x power.
         const timeZone = zoneFor(options.state);
-        const onLocalDay = (item) => Amber.intervalLocalSlots(item, 30, timeZone).some((p) => p.parts.dateStr === selectedDateStr);
-        const newSlots = (n) => Array.from({ length: n }, () => ({ kwh: 0, price: null, count: 0 }));
+        const dayStartMs = Date.parse(Amber.localWallToNemIso(selectedDateStr, 0, 0, timeZone));
+        const dayEndMs = Date.parse(Amber.localWallToNemIso(Amber.addDays(selectedDateStr, 1), 0, 0, timeZone));
+        const numSlots = Math.max(1, Math.round((dayEndMs - dayStartMs) / 300000));
+        const labels = [];
+        const slotNems = [];
+        const seenLabels = new Set();
+        for (let i = 0; i < numSlots; i++) {
+            const slotMs = dayStartMs + i * 300000;
+            const nem = Amber.msToNemIso(slotMs + 1000);
+            slotNems.push(nem);
+            const p = Amber.getClockParts(nem, { clock: 'local', timeZone });
+            const base = `${String(p.hours).padStart(2, '0')}:${String(p.minutes).padStart(2, '0')}`;
+            labels.push(seenLabels.has(base) ? `${base}*` : base);
+            seenLabels.add(base);
+        }
+        const itemSpanMs = (item) => {
+            const dur = parseFloat(item.duration) || 30;
+            const rawEnd = Date.parse(item.nemTime);
+            const endMs = item.processedTime ? rawEnd + 1000 : rawEnd;
+            return { startMs: endMs - dur * 60000, endMs, dur };
+        };
+        const onLocalDay = (item) => {
+            const s = itemSpanMs(item);
+            return s.endMs > dayStartMs && s.startMs < dayEndMs;
+        };
+        const newSlots = (n) => Array.from({ length: n }, () => ({ kwh: 0, price: 0, count: 0 }));
+        const accumulateDay = (slots, item, withPrice) => {
+            const { startMs, dur } = itemSpanMs(item);
+            const kwh = Amber.absKwh(item.kwh);
+            const price = parseFloat(item.perKwh) || 0;
+            const nSub = Math.max(1, Math.round(dur / 5));
+            const perSub = kwh / nSub;
+            for (let k = 0; k < nSub; k++) {
+                const idx = Math.round((startMs + k * 300000 - dayStartMs) / 300000);
+                if (idx < 0 || idx >= numSlots) continue;
+                slots[idx].kwh += perSub;
+                if (withPrice) {
+                    slots[idx].price += price * 5;
+                    slots[idx].count += 5;
+                }
+            }
+        };
 
         const dayData = (generalChannel && generalChannel.usageData || []).filter(onLocalDay);
-        const intervals = newSlots(288);
-        dayData.forEach((item) => accumulate(intervals, item, 5, timeZone, selectedDateStr, true));
+        const intervals = newSlots(numSlots);
+        dayData.forEach((item) => accumulateDay(intervals, item, true));
 
         const dayDataFeedIn = (feedInChannel && feedInChannel.usageData || []).filter(onLocalDay);
-        const feedInIntervals = newSlots(288);
-        dayDataFeedIn.forEach((item) => accumulate(feedInIntervals, item, 5, timeZone, selectedDateStr, true));
+        const feedInIntervals = newSlots(numSlots);
+        dayDataFeedIn.forEach((item) => accumulateDay(feedInIntervals, item, true));
 
         const dayDataControlled = (controlledLoadChannel && controlledLoadChannel.usageData || []).filter(onLocalDay);
-        const controlledLoadIntervals = newSlots(288);
-        dayDataControlled.forEach((item) => accumulate(controlledLoadIntervals, item, 5, timeZone, selectedDateStr, false));
-
-        const labels = intervals.map((_, i) => {
-            const hour = Math.floor(i / 12).toString().padStart(2, '0');
-            const minute = ((i % 12) * 5).toString().padStart(2, '0');
-            return `${hour}:${minute}`;
-        });
+        const controlledLoadIntervals = newSlots(numSlots);
+        dayDataControlled.forEach((item) => accumulateDay(controlledLoadIntervals, item, false));
 
         const usageData = intervals.map((i) => i.kwh * 12);
         const feedInData = feedInIntervals.map((i) => -i.kwh * 12);
@@ -429,7 +504,7 @@
                     title: { display: true, text: `${Amber.formatDate(selectedDateStr, true)}: power and Amber's price${qualityNote}${renewNote}` },
                     tooltip: {
                         position: 'cursor',
-                        callbacks: makeTooltipCallbacks(options.planConfig, options.state, selectedDateStr)
+                        callbacks: makeTooltipCallbacks(options.planConfig, options.state, selectedDateStr, slotNems)
                     },
                     zoom: {
                         zoom: {

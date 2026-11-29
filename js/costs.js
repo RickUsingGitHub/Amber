@@ -217,7 +217,7 @@
         const sig = JSON.stringify([state, planConfig.clock || '', planConfig.timeZone || '', type,
             general ? [planConfig.tou, planConfig.flat] : [planConfig.feedIn, planConfig.feedInWindows]]);
         const hit = capCache && capCache.get(data);
-        if (hit && hit.sig === sig && hit.len === data.length) return hit.map;
+        if (hit && hit.sig === sig && hit.len === data.length && hit.totalKwh === channel.totalKWh) return hit.map;
 
         const map = new Map();
         const used = Object.create(null);
@@ -275,7 +275,7 @@
                 map.set(item, splits);
             });
         }
-        if (capCache) capCache.set(data, { sig, len: data.length, map });
+        if (capCache) capCache.set(data, { sig, len: data.length, totalKwh: channel.totalKWh, map });
         return map;
     };
 
@@ -314,7 +314,12 @@
             }
             return parseFloat(planConfig.flat) || 0;
         }
-        if (channelType === 'controlledLoad') return parseFloat(planConfig.cl) || 0;
+        if (channelType === 'controlledLoad') {
+            const cl = parseFloat(planConfig.cl);
+            if (Number.isFinite(cl) && cl > 0) return cl;
+            return parseFloat(planConfig.tou && planConfig.tou.offpeak && planConfig.tou.offpeak.rate)
+                || parseFloat(planConfig.flat) || 0;
+        }
         const fallback = parseFloat(planConfig.flat) || 0;
         return Amber.getTouRate(Amber.clockPartsForItem(item, planConfig, state), planConfig.tou, fallback);
     };
@@ -477,17 +482,27 @@
     Amber.calculateOtherDemandTariff = function (channelTotals, startDateStr, endDateStr, planConfig, state) {
         const months = Amber.splitChannelsByMonth(channelTotals);
         const keys = Object.keys(months).sort();
+        const clipRange = (k) => {
+            const y = parseInt(k.substring(0, 4), 10);
+            const m = parseInt(k.substring(5, 7), 10);
+            const monthStart = `${k}-01`;
+            const monthEnd = `${k}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
+            return {
+                from: startDateStr && startDateStr > monthStart ? startDateStr : monthStart,
+                to: endDateStr && endDateStr < monthEnd ? endDateStr : monthEnd
+            };
+        };
         if (keys.length > 1) {
             const combined = combineMonthly(keys.map((k) => {
-                const y = parseInt(k.substring(0, 4), 10);
-                const m = parseInt(k.substring(5, 7), 10);
-                const monthStart = `${k}-01`;
-                const monthEnd = `${k}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
-                const from = startDateStr && startDateStr > monthStart ? startDateStr : monthStart;
-                const to = endDateStr && endDateStr < monthEnd ? endDateStr : monthEnd;
+                const { from, to } = clipRange(k);
                 return { month: k, info: Amber.calculateMonthOtherDemandTariff(months[k], from, to, planConfig, state) };
             }), 'applicableDaysCount');
             return combined || { cost: 0, maxDemandKwh: 0, maxDemandTime: null, dailyCharge: 0, applicableDaysCount: 0 };
+        }
+        if (keys.length === 1) {
+            const { from, to } = clipRange(keys[0]);
+            if (from > to) return { cost: 0, maxDemandKwh: 0, maxDemandTime: null, dailyCharge: 0, applicableDaysCount: 0 };
+            return Amber.calculateMonthOtherDemandTariff(months[keys[0]], from, to, planConfig, state);
         }
         return Amber.calculateMonthOtherDemandTariff(channelTotals, startDateStr, endDateStr, planConfig, state);
     };
@@ -513,18 +528,21 @@
         if (demandWindowUsage.length === 0) return empty;
 
         const thirtyMinChunks = {};
+        const chunkDisplayTime = {};
         demandWindowUsage.forEach((item) => {
+            const nem = item.processedTime ? item.nemTime : Amber.adjustNemTime(item.nemTime);
+            const nemKey = Amber.thirtyMinBlockKey(Amber.parseNemParts(nem));
             const parts = Amber.clockPartsForItem(item, planConfig, state);
-            const key = Amber.thirtyMinBlockKey(parts);
-            thirtyMinChunks[key] = (thirtyMinChunks[key] || 0) + Amber.absKwh(item.kwh);
+            thirtyMinChunks[nemKey] = (thirtyMinChunks[nemKey] || 0) + Amber.absKwh(item.kwh);
+            if (!chunkDisplayTime[nemKey]) chunkDisplayTime[nemKey] = Amber.thirtyMinBlockKey(parts);
         });
 
         let maxDemandKwh = 0;
         let maxDemandTime = null;
-        Object.keys(thirtyMinChunks).forEach((startTime) => {
-            if (thirtyMinChunks[startTime] > maxDemandKwh) {
-                maxDemandKwh = thirtyMinChunks[startTime];
-                maxDemandTime = startTime;
+        Object.keys(thirtyMinChunks).forEach((nemKey) => {
+            if (thirtyMinChunks[nemKey] > maxDemandKwh) {
+                maxDemandKwh = thirtyMinChunks[nemKey];
+                maxDemandTime = chunkDisplayTime[nemKey];
             }
         });
         if (maxDemandKwh === 0) return empty;
@@ -811,7 +829,8 @@
                 return Amber.EXPORT_TARIFFS[t];
             }
         }
-        if (site && Amber.canonicalNetwork(site.network) === 'ausgrid' && channel && channel.type === 'feedIn') {
+        if (site && !(site.local && site.estimate && !site.estimate.exportCode)
+            && Amber.canonicalNetwork(site.network) === 'ausgrid' && channel && channel.type === 'feedIn') {
             return Amber.EXPORT_TARIFFS.EA029;
         }
         return null;
@@ -1005,8 +1024,13 @@
         const general = Object.values(channelTotals).find((c) => c.type === 'general');
         if (!general || !Array.isArray(general.usageData) || !general.usageData.length) return { addedKwh: 0 };
 
-        // Restore base kWh first on every channel.
+        // Restore base kWh first on every channel, clearing stale cap/settlement state.
         Object.values(channelTotals).forEach((ch) => {
+            if (capCache && ch.usageData) capCache.delete(ch.usageData);
+            delete ch.amberFeedInSettlement;
+            ch.amberExportCharge = 0;
+            ch.amberExportChargeKwh = 0;
+            ch.amberExportChargeRate = 0;
             let sumKwh = 0;
             let sumAmber = 0;
             (ch.usageData || []).forEach((item) => {
@@ -1027,7 +1051,7 @@
         const byDay = Object.create(null);
         general.usageData.forEach((item) => {
             const parts = Amber.itemClockParts(item, clockOpts);
-            const d = parts.dateStr;
+            const d = Amber.usageDateStr(item) || parts.dateStr;
             if (!byDay[d]) byDay[d] = [];
             byDay[d].push({ item, parts });
         });

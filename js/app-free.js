@@ -80,7 +80,12 @@
         if (show) el.innerHTML = html;
     }
 
+    function cancelBatteryShift() {
+        ++shiftRun;
+    }
+
     async function renderBatteryShift() {
+        const run = ++shiftRun;
         const section = $('batteryShiftSection');
         const monthly = state.monthly;
         const plans = freeWindowPlans();
@@ -105,7 +110,6 @@
             budgets: params.budgets, params: { windowKw: params.windowKw, exportKw: params.exportKw, rte: params.rte, batteryKwh }
         };
         const key = JSON.stringify([monthly.months, plans, opts]);
-        const run = ++shiftRun;
         if (!state.batteryShift || state.batteryShift.key !== key || state.batteryShift.data !== monthly.channelData) {
             $('batteryShiftTable').innerHTML = '<p class="text-sm text-gray-500">Re-timing your meter data…</p>';
             $('batteryShiftMonthly').innerHTML = '';
@@ -240,7 +244,7 @@
 
     // What the other app-*.js files use from this one.
     Object.assign(app, {
-        loadShiftSettings, renderBatteryShift, setupFreeTab
+        loadShiftSettings, renderBatteryShift, cancelBatteryShift, setupFreeTab
     });
 
     if (typeof module === 'object' && module.exports) module.exports = Amber;

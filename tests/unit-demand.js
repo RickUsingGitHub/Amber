@@ -118,5 +118,47 @@ assert(near(settled.rewardKwh, 2), `reward kWh counts 4-9 pm exports only (${set
 assert(near(settled.cost, settled.intervalCost - settled.addBack), 'reward is not credited a second time');
 assert(near(settled.addBack, 1 * 1.232 / 100), 'add-back is the ex-GST charge on all midday kWh');
 
+// Single-month competitor demand clips days to the chosen date range.
+{
+    const singleCt = { E1: { type: 'general', usageData: ct.E1.usageData.filter((i) => i.date < '2026-08-01') } };
+    const clipped = Amber.calculateOtherDemandTariff(singleCt, '2026-07-15', '2026-07-24', plan, 'NSW');
+    assert(clipped.applicableDaysCount === 10 && near(clipped.cost, 8 * 0.5 * 10),
+        `single-month competitor demand clips to range (got ${clipped.applicableDaysCount} days, $${clipped.cost.toFixed(2)})`);
+}
+
+// DST fall-back night (2026-04-05 Sydney): 02:00 AEDT (01:00+10:00) and 02:00 AEST (02:00+10:00)
+// are two distinct 30-min blocks and must not combine into a 2x peak.
+{
+    const dstCt = { E1: Amber.emptyChannel({ identifier: 'E1', type: 'general' }) };
+    Amber.processUsageData([
+        { nemTime: '2026-04-05T01:30:00+10:00', date: '2026-04-05', kwh: 2, perKwh: 20, duration: 30, channelIdentifier: 'E1' },
+        { nemTime: '2026-04-05T02:30:00+10:00', date: '2026-04-05', kwh: 2, perKwh: 20, duration: 30, channelIdentifier: 'E1' }
+    ], dstCt, true);
+    const overnightDemand = { rateType: 'flat', flat: 30, clock: 'local', timeZone: 'Australia/Sydney', demand: { e: true, r: 50, s: '01:00', f: '04:00', days: [0, 1, 2, 3, 4, 5, 6] } };
+    const dstRes = Amber.calculateOtherDemandTariff(dstCt, '2026-04-05', '2026-04-05', overnightDemand, 'NSW');
+    assert(near(dstRes.maxDemandKwh, 2), `DST fall-back repeated 02:00 blocks stay separate (got ${dstRes.maxDemandKwh} kWh, want 2)`);
+}
+
+// What-If overlay: invalidates daily capCache, restores EA029 export charge cleanly, and buckets DST day without splitting.
+{
+    const capPlan = { rateType: 'tou', clock: 'nem', flat: 30, daily: 0, feedIn: 0, tou: { free: { rate: 0, capKwh: 2, windows: [{ start: '00:00', end: '06:00' }] }, offpeak: { rate: 30 } } };
+    const wiCt = { E1: Amber.emptyChannel({ identifier: 'E1', type: 'general' }) };
+    Amber.processUsageData([
+        { nemTime: '2026-10-04T01:00:00+10:00', date: '2026-10-04', kwh: 1, perKwh: 20, duration: 30, channelIdentifier: 'E1' },
+        { nemTime: '2026-10-04T23:30:00+10:00', date: '2026-10-04', kwh: 1, perKwh: 20, duration: 30, channelIdentifier: 'E1' }
+    ], wiCt, true);
+    Amber.calculateOtherSupplierCosts(wiCt, capPlan, 'NSW');
+    assert(near(wiCt.E1.totalOtherCost, 0.30), 'baseline cap cost before What-If ($0.30 for 1 kWh outside free window)');
+    const wi = Amber.applyWhatIfLoads(wiCt, { evKm: 10000, evCharge: 'overnight' }, 'NSW');
+    assert(wi.addedKwh > 0 && near(wi.addedKwh, (10000 / 365) * 0.17 * 1.1), `DST day adds exactly 1 day of EV load (${wi.addedKwh.toFixed(4)} kWh)`);
+    Amber.calculateOtherSupplierCosts(wiCt, capPlan, 'NSW');
+    const expectedOver = (1 + wi.addedKwh - 2) * 0.30 + 0.30;
+    assert(Math.abs(wiCt.E1.totalOtherCost - expectedOver) < 1e-4, `capCache invalidated after What-If ($${wiCt.E1.totalOtherCost.toFixed(4)} vs $${expectedOver.toFixed(4)})`);
+    wiCt.E1.amberExportCharge = 5;
+    wiCt.E1.amberFeedInSettlement = { charge: 5 };
+    Amber.applyWhatIfLoads(wiCt, { evKm: 0, hotWater: '' }, 'NSW');
+    assert(wiCt.E1.amberExportCharge === 0 && !wiCt.E1.amberFeedInSettlement, 'clearing What-If resets stale amberExportCharge/settlement fields');
+}
+
 if (failed) { console.error(`${failed} demand/time test(s) failed`); process.exit(1); }
 console.log('demand/time tests passed');

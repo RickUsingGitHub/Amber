@@ -46,15 +46,28 @@
         Amber.positionTooltip(tooltip, element);
     };
 
-    function channelRowsHtml(channels) {
+    function sumChannelsGst(channels, field, gst) {
+        return Object.values(channels || {}).reduce((sum, data) =>
+            sum + Amber.adjustForGst(data[field] || 0, gst, data.type === 'feedIn'), 0);
+    }
+
+    function summaryEnergyGst(summary, field, gst) {
+        if (gst) return summary[field] || 0;
+        const list = Object.values((summary && summary.channels) || {});
+        if (!list.length) return Amber.adjustForGst(summary[field] || 0, false, false);
+        return sumChannelsGst(summary.channels, field, false);
+    }
+
+    function channelRowsHtml(channels, gst) {
         let html = '';
         Object.values(channels).forEach((data) => {
             if (Math.abs(data.amberCost) > 0.001 || Math.abs(data.otherCost) > 0.001 || Math.abs(data.kwh) > 0.01) {
+                const isFeedIn = data.type === 'feedIn';
                 html += `<tr>
-                    <td class="px-2 py-1 whitespace-nowrap">${data.type === 'feedIn' ? 'Solar sent out' : (data.type === 'controlledLoad' ? 'Hot water' : 'Power bought')}</td>
+                    <td class="px-2 py-1 whitespace-nowrap">${isFeedIn ? 'Solar sent out' : (data.type === 'controlledLoad' ? 'Hot water' : 'Power bought')}</td>
                     <td class="px-2 py-1 text-right">${data.kwh.toFixed(1)} kWh</td>
-                    <td class="px-2 py-1 text-right">${Amber.money(data.amberCost)}</td>
-                    <td class="px-2 py-1 text-right">${Amber.money(data.otherCost)}</td>
+                    <td class="px-2 py-1 text-right">${Amber.money(Amber.adjustForGst(data.amberCost, gst, isFeedIn))}</td>
+                    <td class="px-2 py-1 text-right">${Amber.money(Amber.adjustForGst(data.otherCost, gst, isFeedIn))}</td>
                 </tr>`;
             }
         });
@@ -63,6 +76,7 @@
 
     Amber.showDayTooltip = function (cell, context) {
         Amber.hideTooltip();
+        const gst = context.gstInclusive !== false;
         const dateStr = cell.dataset.date;
         const monthKey = dateStr.substring(0, 7);
         const summary = context.dailySummaries[dateStr];
@@ -78,12 +92,12 @@
 
         const monthDemandInfo = context.demandInfoForTooltip ? context.demandInfoForTooltip[monthKey] : null;
         const planName = context.planName;
-        const otherDaily = (parseFloat(context.otherDailyCents) || 0) / 100;
-        const amberDaily = Amber.amberFixedDaily(context.amberRates, dateStr);
-        const amberDemandCost = summary.amberDemandCost || 0;
-        const otherDemandCost = summary.otherDemandCost || 0;
-        const totalAmberCharges = summary.amberCost + amberDemandCost + amberDaily;
-        const totalOtherCharges = summary.otherCost + otherDemandCost + otherDaily;
+        const otherDaily = Amber.adjustForGst((parseFloat(context.otherDailyCents) || 0) / 100, gst, false);
+        const amberDaily = Amber.adjustForGst(Amber.amberFixedDaily(context.amberRates, dateStr), gst, false);
+        const amberDemandCost = Amber.adjustForGst(summary.amberDemandCost || 0, gst, false);
+        const otherDemandCost = Amber.adjustForGst(summary.otherDemandCost || 0, gst, false);
+        const totalAmberCharges = summaryEnergyGst(summary, 'amberCost', gst) + amberDemandCost + amberDaily;
+        const totalOtherCharges = summaryEnergyGst(summary, 'otherCost', gst) + otherDemandCost + otherDaily;
         const estimatedNote = summary.estimatedCount > 0
             ? `<p class="text-xs text-amber-700 mb-2">${summary.estimatedCount} reading${summary.estimatedCount === 1 ? ' is' : 's are'} still estimated, so this may change a little.</p>`
             : '';
@@ -102,7 +116,7 @@
                 </tr>
             </thead>
             <tbody class="divide-y divide-gray-200">`;
-        contentHtml += channelRowsHtml(summary.channels);
+        contentHtml += channelRowsHtml(summary.channels, gst);
         contentHtml += `<tr class="border-t"></tr>`;
 
         let hasDemandRow = false;
@@ -170,17 +184,20 @@
         });
         if (monthlySummary.daysInMonth === 0) return;
 
+        const gst = context.gstInclusive !== false;
         const tooltip = document.createElement('div');
         tooltip.id = 'day-tooltip';
         tooltip.className = 'absolute bg-white rounded-lg shadow-xl p-4 border border-gray-200 z-10 w-auto';
         const monthDate = new Date(monthKey + '-02T00:00:00');
         const monthName = monthDate.toLocaleString('default', { month: 'long', year: 'numeric' });
         const planName = context.planName;
-        const otherDaily = ((parseFloat(context.otherDailyCents) || 0) / 100) * monthlySummary.daysInMonth;
-        const amberDaily = Amber.amberFixedDaily(context.amberRates, `${monthKey}-01`) * monthlySummary.daysInMonth;
+        const otherDaily = Amber.adjustForGst(((parseFloat(context.otherDailyCents) || 0) / 100) * monthlySummary.daysInMonth, gst, false);
+        const amberDaily = Amber.adjustForGst(Amber.amberFixedDaily(context.amberRates, `${monthKey}-01`) * monthlySummary.daysInMonth, gst, false);
+        const amberDemand = Amber.adjustForGst(monthlySummary.amberDemandCost, gst, false);
+        const otherDemand = Amber.adjustForGst(monthlySummary.otherDemandCost, gst, false);
         const monthDemandInfo = context.demandInfoForTooltip ? context.demandInfoForTooltip[monthKey] : null;
-        const totalAmberCharges = monthlySummary.amberCost + monthlySummary.amberDemandCost + amberDaily;
-        const totalOtherCharges = monthlySummary.otherCost + monthlySummary.otherDemandCost + otherDaily;
+        const totalAmberCharges = summaryEnergyGst(monthlySummary, 'amberCost', gst) + amberDemand + amberDaily;
+        const totalOtherCharges = summaryEnergyGst(monthlySummary, 'otherCost', gst) + otherDemand + otherDaily;
 
         let contentHtml = `<h3 class="text-base font-bold text-gray-800 mb-2">Summary for ${monthName}</h3>`;
         contentHtml += `<table class="min-w-full text-xs">
@@ -193,14 +210,14 @@
                 </tr>
             </thead>
             <tbody class="divide-y divide-gray-200">`;
-        contentHtml += channelRowsHtml(monthlySummary.channels);
+        contentHtml += channelRowsHtml(monthlySummary.channels, gst);
         contentHtml += `<tr class="border-t"></tr>`;
         let hasDemandRow = false;
         if (monthDemandInfo && monthDemandInfo.amber && monthDemandInfo.amber.cost > 0) {
             const maxDemandKw = (monthDemandInfo.amber.maxDemandKwh * 2).toFixed(2);
             contentHtml += `<tr>
                 <td class="px-2 py-1 text-sm" colspan="2">Amber demand charge <span class="font-normal text-gray-500 text-[10px]">(${maxDemandKw}kW peak)</span></td>
-                <td class="px-2 py-1 text-right font-semibold">${Amber.money(monthlySummary.amberDemandCost)}</td>
+                <td class="px-2 py-1 text-right font-semibold">${Amber.money(amberDemand)}</td>
                 <td class="px-2 py-1 text-right"></td>
             </tr>`;
             hasDemandRow = true;
@@ -210,7 +227,7 @@
             contentHtml += `<tr>
                 <td class="px-2 py-1 text-sm" colspan="2">${Amber.escapeHTML(planName)} demand charge <span class="font-normal text-gray-500 text-[10px]">(${maxDemandKw}kW peak)</span></td>
                 <td class="px-2 py-1 text-right"></td>
-                <td class="px-2 py-1 text-right font-semibold">${Amber.money(monthlySummary.otherDemandCost)}</td>
+                <td class="px-2 py-1 text-right font-semibold">${Amber.money(otherDemand)}</td>
             </tr>`;
             hasDemandRow = true;
         }
@@ -229,6 +246,8 @@
     };
 
     Amber.displayCalendar = function (container, context) {
+        Amber.hideTooltip();
+        const gst = context.gstInclusive !== false;
         container.innerHTML = '';
         container.className = 'relative space-y-6 max-h-[80vh] overflow-y-auto pr-2';
         const availableDateSet = new Set(Object.keys(context.dailySummaries));
@@ -246,8 +265,12 @@
             if (!summary) return;
             const monthKey = dateStr.substring(0, 7);
             if (!allMonthlyTotals[monthKey]) allMonthlyTotals[monthKey] = { amber: 0, other: 0, inKwh: 0, outKwh: 0 };
-            const totalAmberCost = summary.amberCost + (summary.amberDemandCost || 0) + Amber.amberFixedDaily(context.amberRates, dateStr);
-            const totalOtherCharges = summary.otherCost + (summary.otherDemandCost || 0) + ((parseFloat(context.otherDailyCents) || 0) / 100);
+            const totalAmberCost = summaryEnergyGst(summary, 'amberCost', gst)
+                + Amber.adjustForGst(summary.amberDemandCost || 0, gst, false)
+                + Amber.adjustForGst(Amber.amberFixedDaily(context.amberRates, dateStr), gst, false);
+            const totalOtherCharges = summaryEnergyGst(summary, 'otherCost', gst)
+                + Amber.adjustForGst(summary.otherDemandCost || 0, gst, false)
+                + Amber.adjustForGst((parseFloat(context.otherDailyCents) || 0) / 100, gst, false);
             allMonthlyTotals[monthKey].amber += totalAmberCost;
             allMonthlyTotals[monthKey].other += totalOtherCharges;
             allMonthlyTotals[monthKey].inKwh += summary.totalInKwh;
@@ -315,7 +338,9 @@
                 const borderClass = 'border border-gray-200';
                 const estimatedClass = summary && summary.estimatedCount > 0 ? ' ring-1 ring-amber-400' : '';
                 if (summary && (summary.totalInKwh > 0 || summary.totalOutKwh > 0)) {
-                    const totalAmberCost = summary.amberCost + (summary.amberDemandCost || 0) + Amber.amberFixedDaily(context.amberRates, dateStr);
+                    const totalAmberCost = summaryEnergyGst(summary, 'amberCost', gst)
+                        + Amber.adjustForGst(summary.amberDemandCost || 0, gst, false)
+                        + Amber.adjustForGst(Amber.amberFixedDaily(context.amberRates, dateStr), gst, false);
                     const costColor = totalAmberCost > 0 ? 'text-red-600' : 'text-green-600';
                     dayHtml = `
                         <div class="calendar-day has-data ${borderClass}${estimatedClass} rounded-md p-2 flex flex-col hover:bg-indigo-50 shadow-sm" data-date="${dateStr}" role="button" tabindex="0" aria-label="Open ${dateStr} on the daily graph">
@@ -339,11 +364,13 @@
             cell.addEventListener('mouseenter', (e) => Amber.showDayTooltip(e.currentTarget, context));
             cell.addEventListener('mouseleave', Amber.hideTooltip);
             cell.addEventListener('click', () => {
+                Amber.hideTooltip();
                 if (typeof context.onDaySelect === 'function') context.onDaySelect(cell.dataset.date);
             });
             cell.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
+                    Amber.hideTooltip();
                     if (typeof context.onDaySelect === 'function') context.onDaySelect(cell.dataset.date);
                 }
             });

@@ -78,29 +78,57 @@
         return parseInt(s.substring(0, 2), 10) * 60 + parseInt(s.substring(3, 5), 10);
     }
 
-    /** Hours of the given windows that apply on a weekday/month (overnight windows wrap). */
+    /** Hours of the given windows that apply on a weekday/month (overlapping windows merged; overnight wraps). */
     Amber.windowHoursOn = function (windows, weekday, month) {
-        return (windows || []).reduce((hours, w) => {
+        const spans = [];
+        (windows || []).forEach((w) => {
             const days = w.days || [];
-            if (days.length && !days.includes(weekday)) return hours;
+            if (days.length && !days.includes(weekday)) return;
             const months = w.months || [];
-            if (months.length && !months.includes(month)) return hours;
+            if (months.length && !months.includes(month)) return;
             const s = minutes(w.start);
-            const f = minutes(w.end);
-            if (s === f) return hours;
-            return hours + (f > s ? f - s : 1440 - s + f) / 60;
-        }, 0);
+            const rawF = minutes(w.end);
+            const f = rawF === 1439 ? 1440 : rawF;
+            if (s === f) return;
+            if (f > s) {
+                spans.push([s, f]);
+            } else {
+                spans.push([s, 1440]);
+                if (f > 0) spans.push([0, f]);
+            }
+        });
+        if (!spans.length) return 0;
+        spans.sort((a, b) => a[0] - b[0]);
+        let total = 0;
+        let curS = spans[0][0];
+        let curE = spans[0][1];
+        for (let i = 1; i < spans.length; i++) {
+            if (spans[i][0] <= curE) {
+                if (spans[i][1] > curE) curE = spans[i][1];
+            } else {
+                total += curE - curS;
+                curS = spans[i][0];
+                curE = spans[i][1];
+            }
+        }
+        total += curE - curS;
+        return total / 60;
     };
+
+    function premiumFeedInWindows(planConfig) {
+        const base = parseFloat(planConfig && planConfig.feedIn) || 0;
+        let maxRate = base;
+        ((planConfig && planConfig.feedInWindows) || []).forEach((w) => {
+            const rate = parseFloat(w.rate) || 0;
+            if (rate > maxRate) maxRate = rate;
+        });
+        if (!(maxRate > base)) return [];
+        return ((planConfig && planConfig.feedInWindows) || []).filter((w) => (parseFloat(w.rate) || 0) === maxRate);
+    }
 
     /** The plan's best time-varying feed-in window (rate above its default feed-in), or null. */
     Amber.premiumFeedInWindow = function (planConfig) {
-        const base = parseFloat(planConfig && planConfig.feedIn) || 0;
-        let best = null;
-        ((planConfig && planConfig.feedInWindows) || []).forEach((w) => {
-            const rate = parseFloat(w.rate) || 0;
-            if (rate > base && (!best || rate > (parseFloat(best.rate) || 0))) best = w;
-        });
-        return best;
+        return premiumFeedInWindows(planConfig)[0] || null;
     };
 
     Amber.planHasFreeWindow = function (planConfig) {
@@ -119,10 +147,52 @@
         items.forEach((item) => { item.kwh *= Math.max(0, factor); });
     }
 
-    function spread(items, kwh) {
+    /**
+     * Allocate kWh across slots without exceeding limitKw per interval. When feedInByTime is passed
+     * (free-window import), slots with no opposing solar export are filled first, and any remaining
+     * import in a solar-export slot absorbs that export first so a slot never both imports and exports.
+     */
+    function spreadCapped(items, kwh, limitKw, feedInByTime) {
         if (!items.length || kwh <= 0) return;
-        const each = kwh / items.length;
-        items.forEach((item) => { item.kwh += each; });
+        let left = kwh;
+        const capOf = (item) => {
+            const slotCap = limitKw > 0 ? limitKw * ((parseFloat(item.duration) || 30) / 60) : Infinity;
+            const exp = feedInByTime && feedInByTime[item.nemTime];
+            return slotCap + (exp ? exp.kwh : 0);
+        };
+        const addToSlot = (item, delta) => {
+            let rem = delta;
+            const exp = feedInByTime && feedInByTime[item.nemTime];
+            if (exp && exp.kwh > 0) {
+                const absorb = Math.min(exp.kwh, rem);
+                exp.kwh -= absorb;
+                rem -= absorb;
+            }
+            item.kwh += rem;
+        };
+        const passes = feedInByTime
+            ? [items.filter((it) => !(feedInByTime[it.nemTime] && feedInByTime[it.nemTime].kwh > 1e-9)), items]
+            : [items];
+        for (let p = 0; p < passes.length && left > 1e-12; p++) {
+            const list = passes[p];
+            if (!list.length) continue;
+            for (let iter = 0; iter < 12 && left > 1e-12; iter++) {
+                const rooms = list.map((it) => Math.max(0, capOf(it) - it.kwh));
+                let active = 0;
+                for (let i = 0; i < rooms.length; i++) if (rooms[i] > 1e-12) active++;
+                if (!active) break;
+                const share = left / active;
+                let used = 0;
+                for (let i = 0; i < list.length; i++) {
+                    if (rooms[i] <= 1e-12) continue;
+                    const add = Math.min(rooms[i], share);
+                    addToSlot(list[i], add);
+                    used += add;
+                }
+                left -= used;
+                if (used <= 1e-12) break;
+            }
+        }
     }
 
     /**
@@ -141,17 +211,19 @@
         const hasBattery = batteryCap > 0;
         const tou = planConfig.tou;
         const fallback = parseFloat(planConfig.flat) || 0;
+        const freeRate = parseFloat(tou.free.rate) || 0;
         const freeCap = parseFloat(tou.free.capKwh) > 0 ? parseFloat(tou.free.capKwh) : Infinity;
-        const premium = Amber.premiumFeedInWindow(planConfig);
+        const premiums = premiumFeedInWindows(planConfig);
+        const premium = premiums[0] || null;
         const premiumRate = premium ? parseFloat(premium.rate) || 0 : null;
         const premiumCap = premium && parseFloat(premium.capKwh) > 0 ? parseFloat(premium.capKwh) : Infinity;
         const defaultFit = parseFloat(planConfig.feedIn) || 0;
-        const exportValue = premium ? premiumRate : defaultFit;
 
         const out = {};
         const days = Object.create(null);
+        const feedInByTime = Object.create(null);
         const day = (dateStr, parts) => days[dateStr] || (days[dateStr] = {
-            parts, free: [], loads: Object.create(null), premium: [], battery: []
+            parts, free: [], loads: Object.create(null), premium: [], premiumBattery: [], battery: []
         });
 
         Object.keys(channelTotals || {}).forEach((id) => {
@@ -168,10 +240,15 @@
                     const bucket = d.loads[key] || (d.loads[key] = { rate: cls.rate, items: [], kwh: 0 });
                     bucket.items.push(item);
                     bucket.kwh += item.kwh;
-                } else if (premium && Amber.windowMatches(premium, parts)) {
-                    d.premium.push(item);
-                } else if (Amber.timeInWindow(parts, p.batteryExportStart, p.batteryExportEnd)) {
-                    d.battery.push(item);
+                } else {
+                    feedInByTime[item.nemTime] = item;
+                    const inBattWin = Amber.timeInWindow(parts, p.batteryExportStart, p.batteryExportEnd);
+                    if (premiums.some((w) => Amber.windowMatches(w, parts))) {
+                        d.premium.push(item);
+                        if (inBattWin) d.premiumBattery.push(item);
+                    } else if (inBattWin) {
+                        d.battery.push(item);
+                    }
                 }
             });
         });
@@ -182,87 +259,128 @@
         Object.keys(days).forEach((dateStr) => {
             const d = days[dateStr];
             summary.days += 1;
-            const freeHours = Amber.windowHoursOn(tou.free.windows, d.parts.weekday, d.parts.month);
-            let room = d.free.length
-                ? Math.max(0, Math.min(freeCap, windowKw * freeHours) - sum(d.free))
-                : 0;
+            const solarInFree = d.free.reduce((s, it) => s + ((feedInByTime[it.nemTime] && feedInByTime[it.nemTime].kwh) || 0), 0);
+            const freeHeadroom = d.free.reduce((s, it) => {
+                const slotCap = windowKw * ((parseFloat(it.duration) || 30) / 60);
+                const exp = (feedInByTime[it.nemTime] && feedInByTime[it.nemTime].kwh) || 0;
+                return s + Math.max(0, slotCap - it.kwh) + exp;
+            }, 0);
+            const capRoom = freeCap === Infinity ? Infinity : Math.max(0, freeCap - sum(d.free)) + solarInFree;
+            let room = d.free.length ? Math.max(0, Math.min(capRoom, freeHeadroom)) : 0;
             // The battery holds what it can of the budget; the rest is load that moves itself.
             let budget = Math.min(budgetPerDay, batteryCap);
             let loadBudget = budgetPerDay - budget;
+            let battUsed = 0;
             let windowImport = 0;
             const loads = Object.keys(d.loads).map((k) => d.loads[k]).sort((a, b) => b.rate - a.rate);
             loads.forEach((b) => { b.left = b.kwh; });
 
             const shift = (bucket) => {
-                const direct = Math.min(bucket.left, loadBudget, room);
-                if (direct > 0) {
-                    bucket.left -= direct;
-                    loadBudget -= direct;
-                    room -= direct;
-                    windowImport += direct;
-                    summary.shiftedKwh += direct;
-                    summary.loadShiftedKwh += direct;
+                if (bucket.rate > freeRate) {
+                    const direct = Math.min(bucket.left, loadBudget, room);
+                    if (direct > 0) {
+                        bucket.left -= direct;
+                        loadBudget -= direct;
+                        room -= direct;
+                        windowImport += direct;
+                        summary.shiftedKwh += direct;
+                        summary.loadShiftedKwh += direct;
+                    }
                 }
-                const m = Math.min(bucket.left, budget, room * rte);
-                if (m <= 0) return;
-                bucket.left -= m;
-                budget -= m;
-                room -= m / rte;
-                windowImport += m / rte;
-                summary.shiftedKwh += m;
+                if (bucket.rate > freeRate / rte) {
+                    const m = Math.min(bucket.left, budget, room * rte, Math.max(0, batteryCap - battUsed));
+                    if (m <= 0) return;
+                    bucket.left -= m;
+                    budget -= m;
+                    battUsed += m;
+                    room -= m / rte;
+                    windowImport += m / rte;
+                    summary.shiftedKwh += m;
+                }
             };
 
-            // 1. Shift grid use worth more than an export into the free window.
-            loads.filter((b) => b.rate > 0 && (premiumRate == null || b.rate > premiumRate)).forEach(shift);
+            const hasPremiumToday = d.premium.length > 0 && premiumRate != null;
+            const dayExportValue = hasPremiumToday ? premiumRate : defaultFit;
 
-            // 2. Battery exports cover remaining grid use priced above the export value.
-            // Without a battery, evening exports are solar and stay where they are.
+            // 1. Shift grid use worth more than an export into the free window.
+            loads.filter((b) => b.rate > freeRate && (!hasPremiumToday || b.rate > premiumRate)).forEach(shift);
+
+            // 2. Battery exports cover remaining grid use priced above the day's export value.
+            // Without a battery, evening exports are solar and stay where they are; afternoon solar
+            // inside a wide premium window (outside batteryExportStart..End) is also left alone.
             const batteryKwh = hasBattery ? sum(d.battery) : 0;
-            const premiumKwh = sum(d.premium);
+            const premiumBattKwh = hasBattery ? sum(d.premiumBattery) : 0;
+            const premiumNonBattKwh = sum(d.premium) - premiumBattKwh;
             let batteryLeft = batteryKwh;
-            let premiumLeft = premiumKwh;
-            if (hasBattery) loads.filter((b) => b.rate > exportValue).forEach((b) => {
-                const fromBattery = Math.min(b.left, batteryLeft);
+            let premiumBattLeft = premiumBattKwh;
+            if (hasBattery) loads.filter((b) => b.rate > dayExportValue).forEach((b) => {
+                let capLeft = Math.max(0, batteryCap - battUsed);
+                const fromBattery = Math.min(b.left, batteryLeft, capLeft);
                 b.left -= fromBattery;
                 batteryLeft -= fromBattery;
-                const fromPremium = Math.min(b.left, premiumLeft);
+                battUsed += fromBattery;
+                capLeft -= fromBattery;
+                const fromPremium = Math.min(b.left, premiumBattLeft, capLeft);
                 b.left -= fromPremium;
-                premiumLeft -= fromPremium;
+                premiumBattLeft -= fromPremium;
+                battUsed += fromPremium;
                 summary.redirectedKwh += fromBattery + fromPremium;
             });
 
-            // 3. Move the remaining battery exports into the best feed-in window.
-            let exportRoom = hasBattery && premium && d.premium.length
-                ? Math.max(0, Math.min(premiumCap, exportKw * Amber.windowHoursOn([premium], d.parts.weekday, d.parts.month)) - premiumLeft)
+            // 3. Move remaining battery exports into the best feed-in window (respecting per-slot exportKw & cap).
+            const premiumLeft = premiumNonBattKwh + premiumBattLeft;
+            const premHeadroom = d.premium.reduce((s, it) => {
+                const slotCap = exportKw * ((parseFloat(it.duration) || 30) / 60);
+                // Account for any reduction on premiumBattery items scaled back in Step 2.
+                const cur = (premiumBattKwh > 0 && d.premiumBattery.includes(it))
+                    ? it.kwh * (premiumBattLeft / premiumBattKwh) : it.kwh;
+                return s + Math.max(0, slotCap - cur);
+            }, 0);
+            let exportRoom = hasBattery && hasPremiumToday
+                ? Math.max(0, Math.min(premiumCap - premiumLeft, premHeadroom))
                 : 0;
-            const retimed = Math.min(batteryLeft, exportRoom);
+            const retimed = Math.min(batteryLeft, exportRoom, Math.max(0, batteryCap - battUsed));
             batteryLeft -= retimed;
+            battUsed += retimed;
             exportRoom -= retimed;
             summary.retimedKwh += retimed;
 
-            // 4. Spend what is left: extra exports where the window pays more than shifting saves.
+            // Any leftover battery export that couldn't fit in the premium window can still offset load > defaultFit.
+            if (hasBattery && batteryLeft > 1e-9 && dayExportValue > defaultFit) {
+                loads.filter((b) => b.rate > defaultFit && b.left > 0).forEach((b) => {
+                    const fromLeftover = Math.min(b.left, batteryLeft, Math.max(0, batteryCap - battUsed));
+                    if (fromLeftover <= 0) return;
+                    b.left -= fromLeftover;
+                    batteryLeft -= fromLeftover;
+                    battUsed += fromLeftover;
+                    summary.redirectedKwh += fromLeftover;
+                });
+            }
+
+            // 4. Spend what is left: extra exports where the window pays more than free-window charging costs.
             let extraExport = 0;
-            if (hasBattery && premium && premiumRate > 0) {
-                const x = Math.min(exportRoom, budget, room * rte);
+            if (hasBattery && hasPremiumToday && premiumRate > freeRate / rte) {
+                const x = Math.min(exportRoom, budget, room * rte, Math.max(0, batteryCap - battUsed));
                 if (x > 0) {
                     extraExport = x;
                     // eslint-disable-next-line no-useless-assignment -- keeps the tally right for any step added after this one
                     exportRoom -= x;
                     budget -= x;
+                    battUsed += x;
                     room -= x / rte;
                     windowImport += x / rte;
                     summary.extraExportKwh += x;
                 }
             }
-            loads.filter((b) => b.rate > 0 && b.left > 0).forEach(shift);
+            loads.filter((b) => b.rate > freeRate && b.left > 0).forEach(shift);
 
             // Write the day back onto the copied intervals.
             loads.forEach((b) => { if (b.kwh > 0) scaleItems(b.items, b.left / b.kwh); });
-            spread(d.free, windowImport);
+            spreadCapped(d.free, windowImport, windowKw, feedInByTime);
             summary.addedWindowImportKwh += windowImport;
             if (batteryKwh > 0) scaleItems(d.battery, batteryLeft / batteryKwh);
-            if (premiumKwh > 0) scaleItems(d.premium, premiumLeft / premiumKwh);
-            spread(d.premium, retimed + extraExport);
+            if (premiumBattKwh > 0) scaleItems(d.premiumBattery, premiumBattLeft / premiumBattKwh);
+            spreadCapped(d.premium, retimed + extraExport, exportKw, null);
         });
 
         Object.keys(out).forEach((id) => {
@@ -283,37 +401,52 @@
         return job.finish(plans.map(job.planRow));
     };
 
-    /** Same as batteryShiftTable, yielding to the browser after each plan-month (a year of 5-minute data takes seconds). */
+    /** Same as batteryShiftTable, yielding to the browser after each budget/month (a year of 5-minute data takes seconds). */
     Amber.batteryShiftTableAsync = async function (channelTotals, months, plans, opts, isCancelled) {
         const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
         const job = shiftJob(channelTotals, months, opts);
         const rows = [];
         for (let i = 0; i < plans.length; i++) {
+            const prepared = await job.preparePlanAsync(plans[i], pause, isCancelled);
+            if (!prepared) return null;
             const row = job.newRow(plans[i]);
             for (let j = 0; j < job.months.length; j++) {
                 await pause();
                 if (isCancelled && isCancelled()) return null;
-                job.addMonth(row, plans[i], job.months[j]);
+                job.addMonth(row, plans[i], job.months[j], prepared);
             }
             rows.push(row);
         }
         return job.finish(rows);
     };
 
-    function shiftJob(channelTotals, months, opts) {
-        const o = opts || {};
-        const budgets = o.budgets || Amber.REDISPATCH_DEFAULTS.budgets;
-        const gst = o.gstInclusive !== false;
+    function splitByMonth(channels, months) {
         const byMonth = {};
         months.forEach((m) => { byMonth[m] = {}; });
-        Object.keys(channelTotals || {}).forEach((id) => {
-            const src = channelTotals[id];
+        Object.keys(channels || {}).forEach((id) => {
+            const src = channels[id];
             months.forEach((m) => { byMonth[m][id] = Amber.emptyChannel(src); });
             (src.usageData || []).forEach((item) => {
                 const bucket = byMonth[Amber.usageDateStr(item).substring(0, 7)];
                 if (bucket) bucket[id].usageData.push(item);
             });
         });
+        return byMonth;
+    }
+
+    function shiftJob(channelTotals, months, opts) {
+        const o = opts || {};
+        const budgets = o.budgets || Amber.REDISPATCH_DEFAULTS.budgets;
+        const gst = o.gstInclusive !== false;
+        const monthSet = new Set(months);
+        const inSpan = {};
+        Object.keys(channelTotals || {}).forEach((id) => {
+            const src = channelTotals[id];
+            inSpan[id] = Object.assign(Amber.emptyChannel(src), {
+                usageData: (src.usageData || []).filter((item) => monthSet.has(Amber.usageDateStr(item).substring(0, 7)))
+            });
+        });
+        const byMonth = splitByMonth(inSpan, months);
         const monthEnd = (m) => {
             const last = new Date(parseInt(m.substring(0, 4), 10), parseInt(m.substring(5, 7), 10), 0).getDate();
             return `${m}-${String(last).padStart(2, '0')}`;
@@ -331,16 +464,33 @@
             amber.demand += adj(t.amberDemand);
         });
 
+        // Re-dispatch across the contiguous multi-month span first so DST month boundaries don't
+        // strand the last NEM hour (23:00–24:00 = 00:00–01:00 next month local) in an empty day.
+        const preparePlan = (plan) => budgets.map((b) => {
+            const re = Amber.redispatchForPlan(inSpan, plan.config, o.state, Object.assign({}, o.params, { budgetKwh: b }));
+            return re ? splitByMonth(re.channels, months) : null;
+        });
+        const preparePlanAsync = async (plan, pause, isCancelled) => {
+            const out = [];
+            for (let i = 0; i < budgets.length; i++) {
+                await pause();
+                if (isCancelled && isCancelled()) return null;
+                const re = Amber.redispatchForPlan(inSpan, plan.config, o.state, Object.assign({}, o.params, { budgetKwh: budgets[i] }));
+                out.push(re ? splitByMonth(re.channels, months) : null);
+            }
+            return out;
+        };
+
         const newRow = (plan) => ({ name: plan.name, metered: 0, shifted: budgets.map(() => 0), byMonth: {} });
-        const addMonth = (row, plan, m) => {
+        const addMonth = (row, plan, m, prepared) => {
             const from = `${m}-01`;
             const to = monthEnd(m);
             const days = Amber.inclusiveDayCount(from, to);
             const options = { startDateStr: from, endDateStr: to, numDays: days, state: o.state, gstInclusive: gst, amberRates: o.amberRates };
             const metered = Amber.computePlanTotals(byMonth[m], plan.config, options).otherTotal;
             const shifted = budgets.map((b, i) => {
-                const re = Amber.redispatchForPlan(byMonth[m], plan.config, o.state, Object.assign({}, o.params, { budgetKwh: b }));
-                const v = re ? Amber.computePlanTotals(re.channels, plan.config, options).otherTotal : metered;
+                const reMonth = prepared && prepared[i] && prepared[i][m];
+                const v = reMonth ? Amber.computePlanTotals(reMonth, plan.config, options).otherTotal : metered;
                 row.shifted[i] += v;
                 return v;
             });
@@ -348,11 +498,12 @@
             row.byMonth[m] = { metered, shifted };
         };
         const planRow = (plan) => {
+            const prepared = preparePlan(plan);
             const row = newRow(plan);
-            months.forEach((m) => addMonth(row, plan, m));
+            months.forEach((m) => addMonth(row, plan, m, prepared));
             return row;
         };
-        return { months, newRow, addMonth, planRow, finish: (rows) => ({ months, budgets, amber, plans: rows }) };
+        return { months, newRow, preparePlanAsync, addMonth, planRow, finish: (rows) => ({ months, budgets, amber, plans: rows }) };
     }
 
     if (typeof module === 'object' && module.exports) module.exports = Amber;

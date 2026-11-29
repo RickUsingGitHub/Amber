@@ -113,13 +113,13 @@
                 storedDemand = null;
             }
         }
-        $('amberConnectionRate').value = (!storedConn || storedConn === '109.894')
+        $('amberConnectionRate').value = (storedConn == null || storedConn === '' || storedConn === '109.894')
             ? Amber.DEFAULT_AMBER_CONNECTION_CENTS
             : storedConn;
-        $('amberSubscriptionRate').value = (!storedSub || storedSub === '82.203')
+        $('amberSubscriptionRate').value = (storedSub == null || storedSub === '' || storedSub === '82.203')
             ? Amber.DEFAULT_AMBER_SUBSCRIPTION_CENTS
             : storedSub;
-        $('amberDemandRate').value = storedDemand || Amber.DEFAULT_AMBER_DEMAND_CENTS;
+        $('amberDemandRate').value = (storedDemand != null && storedDemand !== '') ? storedDemand : Amber.DEFAULT_AMBER_DEMAND_CENTS;
         $('amberConnectionRatePrev').value = storedPrev[0] != null && storedPrev[0] !== '' ? storedPrev[0] : Amber.PREVIOUS_AMBER_CONNECTION_CENTS;
         $('amberSubscriptionRatePrev').value = storedPrev[1] != null && storedPrev[1] !== '' ? storedPrev[1] : Amber.PREVIOUS_AMBER_SUBSCRIPTION_CENTS;
         $('amberDemandRatePrev').value = storedPrev[2] != null && storedPrev[2] !== '' ? storedPrev[2] : Amber.PREVIOUS_AMBER_DEMAND_CENTS;
@@ -129,15 +129,23 @@
     function readAmberRates() {
         const site = selectedSite();
         if (site && site.local && site.amberRates) return Object.assign({}, site.amberRates);
+        const numOr = (id, fallback) => {
+            const raw = String($(id).value || '').trim();
+            if (raw === '') return fallback;
+            const v = parseFloat(raw);
+            return Number.isFinite(v) && v >= 0 ? v : fallback;
+        };
         const prev = (id) => {
-            const v = parseFloat($(id).value);
-            return Number.isFinite(v) && v > 0 ? v : null;
+            const raw = String($(id).value || '').trim();
+            if (raw === '') return null;
+            const v = parseFloat(raw);
+            return Number.isFinite(v) && v >= 0 ? v : null;
         };
         return {
-            connectionCents: parseFloat($('amberConnectionRate').value) || Amber.DEFAULT_AMBER_CONNECTION_CENTS,
-            subscriptionCents: parseFloat($('amberSubscriptionRate').value) || Amber.DEFAULT_AMBER_SUBSCRIPTION_CENTS,
-            demandCents: parseFloat($('amberDemandRate').value) || Amber.DEFAULT_AMBER_DEMAND_CENTS,
-            // Days before 1 July use last financial year's charges (blank = same as now).
+            connectionCents: numOr('amberConnectionRate', Amber.DEFAULT_AMBER_CONNECTION_CENTS),
+            subscriptionCents: numOr('amberSubscriptionRate', Amber.DEFAULT_AMBER_SUBSCRIPTION_CENTS),
+            demandCents: numOr('amberDemandRate', Amber.DEFAULT_AMBER_DEMAND_CENTS),
+            // Days before 1 July use last financial year's charges (blank = same as now; 0 = explicit zero).
             earlier: {
                 until: Amber.AMBER_RATES_CHANGE_DATE,
                 connectionCents: prev('amberConnectionRatePrev'),

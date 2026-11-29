@@ -16,20 +16,34 @@ const types = {
 };
 
 const server = http.createServer((req, res) => {
-    const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
-    const filePath = path.join(root, urlPath === '/' ? 'index.html' : urlPath);
-    if (!filePath.startsWith(root)) {
+    let urlPath;
+    try {
+        urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+    } catch (e) {
+        res.writeHead(400);
+        res.end('Bad request');
+        return;
+    }
+    if (urlPath.includes('\0')) {
+        res.writeHead(400);
+        res.end('Bad request');
+        return;
+    }
+    const filePath = path.resolve(root, '.' + (urlPath === '/' ? '/index.html' : urlPath));
+    const rel = path.relative(root, filePath);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
     }
     fs.readFile(filePath, (err, data) => {
         if (err) {
-            res.writeHead(err.code === 'ENOENT' ? 404 : 500);
-            res.end(err.code === 'ENOENT' ? 'Not found' : 'Error');
+            const code = err.code === 'ENOENT' ? 404 : (err.code === 'EISDIR' ? 403 : 500);
+            res.writeHead(code);
+            res.end(code === 404 ? 'Not found' : (code === 403 ? 'Forbidden' : 'Error'));
             return;
         }
-        res.writeHead(200, { 'Content-Type': types[path.extname(filePath)] || 'application/octet-stream' });
+        res.writeHead(200, { 'Content-Type': types[path.extname(filePath).toLowerCase()] || 'application/octet-stream' });
         res.end(data);
     });
 });

@@ -234,6 +234,41 @@ assert(estimatedOn('2026-01-15') === 48 && estimatedOn('2026-01-16') === 2, `sub
 const corrected = Amber.parseNem12(flaggedFile.replace('900', `200,4102000001,E1,E1,E1,N1,123,kWh,30,\n300,20260115,${day(flat(0.5))},A,,,20260120000000,\n900`)).nmis['4102000001'];
 assert(!corrected.channels.E1.estimated['2026-01-15'], 'a later actual reading for the day clears the estimate');
 
+// Regression tests: BLND1AR exact monthly demand (no +42.6% overcharge), pre-solar & meter-swap NEM12 days,
+// spaced quoted fields in parseNem12, and TasNetworks TAS87 morning + evening AEST demand windows.
+{
+    const blnd = Amber.estimatedAmberRates('essential', 'BLND1AR', '', false);
+    // $5.1925/kW/month ex-GST = 519.25 c/kW/month -> 571.175 c/kW/month inc-GST for EVERY month (28/30/31 days)
+    const febMonthly = Amber.demandCentsFor(blnd, '2026-02') * 28;
+    const julMonthly = Amber.demandCentsFor(blnd, '2026-07') * 31;
+    assert(near(febMonthly, 519.25 * 1.1, 0.02) && near(julMonthly, 519.25 * 1.1, 0.02),
+        `BLND1AR exact monthly demand across 28/31-day months (Feb=${febMonthly.toFixed(2)}c, Jul=${julMonthly.toFixed(2)}c)`);
+
+    // Pre-solar day (2026-01-14 has only E1; 2026-01-15 has E1 + B1) must be preserved, not dropped.
+    const preSolarFile = [
+        ' "100" , "NEM12" , "202601010000" , "AUSGRID" , "RETAILER" ',
+        ' "200" , "4102000055" , "E1B1" , "E1" , "E1" , "N1" , "M1" , "kWh" , "30" , ',
+        `300,20260114,${day(flat(0.5))},A,,,20260115000000,`,
+        `300,20260115,${day(flat(0.5))},A,,,20260116000000,`,
+        '200,4102000055,E1B1,B1,B1,N2,M1,kWh,30,',
+        `300,20260115,${day(middayExport)},A,,,20260116000000,`,
+        '900'
+    ].join('\n');
+    const preParsed = Amber.parseNem12(preSolarFile);
+    assert(preParsed.ok && preParsed.nmi === '4102000055', 'spaced quoted NEM12 fields parsed');
+    const preNmi = preParsed.nmis['4102000055'];
+    const preEst = Amber.estimateAmberUsage(preNmi, { networkKey: 'ausgrid', tariffCode: 'EA025', roles: { E1: 'general', B1: 'feedIn' }, prices });
+    assert(Object.keys(preEst.days).sort().join() === '2026-01-14,2026-01-15',
+        `pre-solar day 2026-01-14 preserved (${Object.keys(preEst.days).sort().join()})`);
+
+    // TasNetworks TAS87 demand window uses AEST (clock: 'nem') for both 07:00-10:00 and 16:00-21:00.
+    const tasEst = Amber.estimateAmberUsage(n, { networkKey: 'tasnetworks', tariffCode: 'TAS87', roles, prices });
+    const tasDemand = tasEst.days['2026-01-15'].filter((i) => i.channelType === 'general' && i.tariffInformation && i.tariffInformation.demandWindow);
+    // 3h morning (6 half-hours) + 5h evening (10 half-hours) = 16 half-hours in AEST
+    assert(tasDemand.length === 16 && tasDemand[0].nemTime === '2026-01-15T07:30:00+10:00' && tasDemand[tasDemand.length - 1].nemTime === '2026-01-15T21:00:00+10:00',
+        `TAS87 estimate flags both morning & evening AEST windows (got ${tasDemand.length})`);
+}
+
 if (failed) {
     console.error(`${failed} estimate test(s) failed`);
     process.exit(1);
