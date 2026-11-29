@@ -458,9 +458,12 @@
         if (existing.kwh > 0) {
             progress('Working out what your battery does now…', 0.03);
             const pv = existing.solarKw > 0 ? Amber.solarSlotsPerKw(year, weather, { tilt: num('planTilt'), orientation: existing.facing }).map((x) => x * existing.solarKw) : null;
+            const rp = readingsPlan && readingsPlan !== 'Amber' ? plans.find((p) => p.name === readingsPlan) : null;
+            const rpCard = rp && rp.config ? Amber.planRateCard(year, rp.config, state) : null;
             unwound = Amber.plannerUnwindBattery(year, {
                 kwh: existing.kwh, kw: existing.kw, rte: (num('planRte') || 90) / 100, solarKw: existing.solarKw, pv,
-                cosZ: Amber.solarCosZenithSlots(year, weather.lat, weather.lon)
+                cosZ: Amber.solarCosZenithSlots(year, weather.lat, weather.lon),
+                buyPrices: rpCard ? rpCard.imp : null, sellPrices: rpCard ? rpCard.exp : null
             });
             searchYear = unwound.year;
         }
@@ -658,12 +661,14 @@
     function paybackText(fin) {
         const years = ui.results.f.years;
         if (fin.capex.total <= 0) return 'nothing to pay back';
+        const what = fin.batteryBought && fin.inverterBought ? 'the battery and inverter'
+            : fin.batteryBought ? 'the battery' : 'the inverter';
         if (fin.payback == null) {
             return dipped(fin)
-                ? `is back to $0 after ${yearsText(fin.firstPayback)}, but replacing the battery puts it behind again and it isn't ahead for good within ${years} years`
+                ? `is back to $0 after ${yearsText(fin.firstPayback)}, but replacing ${what} puts it behind again and it isn't ahead for good within ${years} years`
                 : `doesn't pay back within ${years} years`;
         }
-        if (dipped(fin)) return `pays back for good in ${yearsText(fin.payback)} (it's back to $0 after ${yearsText(fin.firstPayback)}, then replacing the battery puts it behind for a while)`;
+        if (dipped(fin)) return `pays back for good in ${yearsText(fin.payback)} (it's back to $0 after ${yearsText(fin.firstPayback)}, then replacing ${what} puts it behind for a while)`;
         return `pays back in ${yearsText(fin.payback)}`;
     }
 
@@ -1191,7 +1196,7 @@
         facts.push(['Feed-in below zero', r.switchOff ? 'the panels switch off (a "curtailable" inverter); a battery soaks up what it can first' : 'the panels keep sending power out, and that costs you']);
         if (x.fin && x.fin.capex.total > 0) facts.push(['Up front', capexText(x)]);
         facts.push(['Power prices', `${plan.amber ? 'Amber\'s prices over your readings\' year' : `the plan's rates as at ${fmtDate(Amber.templateAsAt(plan.config))}`}, rising ${f.escalation}% a year`]);
-        facts.push(['Money', `worth is counted in today's money at ${f.discount}% a year over ${f.years} years${hardware ? `; the inverter is replaced every ${f.inverterLife} years for ${dollars(f.inverterCost)}` : ''}`]);
+        facts.push(['Money', `worth is counted in today's money at ${f.discount}% a year over ${f.years} years${x.solarKw > 0 ? `; the inverter is replaced every ${f.inverterLife} years for ${dollars(f.inverterCost)}` : ''}`]);
         html += `<h4 class="text-sm font-semibold text-gray-800 mt-5 mb-1">What it assumes</h4>`
             + `<dl class="grid grid-cols-1 sm:grid-cols-4 gap-x-4 gap-y-1 text-sm" data-numbers="assumes">${facts.map(([a, b]) => `<dt class="font-medium text-gray-800">${esc(a)}</dt><dd class="sm:col-span-3 text-gray-700 mb-1 sm:mb-0">${esc(b)}</dd>`).join('')}</dl>`
             + '<p class="text-xs text-gray-500 mt-2">Change these under "Roof and panels", "Battery" and "Prices and rebates", then run again.</p>';
@@ -1242,11 +1247,19 @@
                 }
             });
         }
-        let repl = x.batteryKwh > 0 ? ` The battery is replaced in year ${r.f.batteryLife + 1}${r.f.batteryLife + 1 <= r.f.years ? '' : ' (after this chart)'}, the inverter in year ${r.f.inverterLife + 1}: the dips.` : '';
+        const replParts = [];
+        if (x.batteryKwh > 0) replParts.push(`the battery is replaced in year ${r.f.batteryLife + 1}${r.f.batteryLife + 1 <= r.f.years ? '' : ' (after this chart)'}`);
+        if (x.solarKw > 0) replParts.push(`the inverter in year ${r.f.inverterLife + 1}${r.f.inverterLife + 1 <= r.f.years ? '' : ' (after this chart)'}`);
+        let repl = replParts.length ? ` ${replParts[0].charAt(0).toUpperCase()}${replParts[0].slice(1)}${replParts.length > 1 ? `, ${replParts[1]}` : ''}: the dip${replParts.length > 1 ? 's' : ''}.` : '';
         const fin = x.fin;
-        if (fin.residual && fin.residual.total > 0 && fin.batteryBought) {
-            const left = r.f.batteryLife - (r.f.years - fin.batteryBought.year + 1);
-            repl += ` When the ${r.f.years} years are up, the replacement battery still has ${left} of its ${r.f.batteryLife} years to go, worth about ${dollars(fin.residual.total)} then (with the inverter's). That isn't on the chart, which is cash only, but it counts toward the worth in today's money.`;
+        if (fin.residual && fin.residual.total > 0) {
+            if (fin.batteryBought) {
+                const left = r.f.batteryLife - (r.f.years - fin.batteryBought.year + 1);
+                repl += ` When the ${r.f.years} years are up, the replacement battery still has ${left} of its ${r.f.batteryLife} years to go, worth about ${dollars(fin.residual.total)} then${fin.inverterBought ? ' (with the inverter\'s)' : ''}. That isn't on the chart, which is cash only, but it counts toward the worth in today's money.`;
+            } else if (fin.inverterBought) {
+                const left = r.f.inverterLife - (r.f.years - fin.inverterBought.year + 1);
+                repl += ` When the ${r.f.years} years are up, the replacement inverter still has ${left} of its ${r.f.inverterLife} years to go, worth about ${dollars(fin.residual.total)} then. That isn't on the chart, which is cash only, but it counts toward the worth in today's money.`;
+            }
         }
         notes.innerHTML = keenHtml(x) + `<p>Paid ${dollars(x.fin.capex.total)} now; the line climbs as the savings come in. It ${paybackText(x.fin)} at today's prices (${high.payback != null ? `${high.payback.toFixed(1)} years` : 'never'} if prices are 20% higher, ${low.payback != null ? `${low.payback.toFixed(1)} years` : 'never'} if 20% lower).${repl}</p>`
             + `<p class="text-gray-600">Savings here are against nothing new on ${esc(label(r.compare.plan))}${r.compare === r.free ? ', the cheapest plan as things are, so they count only what the panels and battery add' : ', so they include anything gained just by switching plan'}. They shrink as the panels and battery wear, and grow as power prices rise ${r.f.escalation}% a year.</p>`;

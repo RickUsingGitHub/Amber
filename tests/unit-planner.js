@@ -457,15 +457,15 @@ assert(plans.some((p) => p.config.tou && p.config.tou.free && p.config.tou.free.
         && flatCost(stored.imp, stored.exp) < flatCost(thrown.imp, thrown.exp) - 300,
         `zero export: the battery stores ${stored.charged.toFixed(0)} kWh of solar the limit would have thrown away, and nothing reaches the grid`);
 
-    // Battery foresight modes: optimal >= realistic, and tou runs cleanly.
+    // Battery foresight modes: optimal >= realistic, and tou runs cleanly without exporting to grid.
     const optRun = Amber.simulateBattery(backA.year, Amber.plannerFlows(backA.year, {}), Amber.plannerBatteryPrices(backA.year, amberPlan, null, model), Object.assign({}, battery, { foresight: 'optimal' }));
     const realRun = Amber.simulateBattery(backA.year, Amber.plannerFlows(backA.year, {}), Amber.plannerBatteryPrices(backA.year, amberPlan, null, model), Object.assign({}, battery, { foresight: 'realistic' }));
     const touRun = Amber.simulateBattery(backA.year, Amber.plannerFlows(backA.year, {}), Amber.plannerBatteryPrices(backA.year, amberPlan, null, model), Object.assign({}, battery, { foresight: 'tou' }));
     const optBill = amberCost(optRun.imp, optRun.exp);
     const realBill = amberCost(realRun.imp, realRun.exp);
     const touBill = amberCost(touRun.imp, touRun.exp);
-    assert(Number.isFinite(optBill) && Number.isFinite(realBill) && Number.isFinite(touBill) && optBill <= realBill + 1e-6,
-        `battery foresight modes: optimal ($${optBill.toFixed(0)}) <= realistic ($${realBill.toFixed(0)}), tou ($${touBill.toFixed(0)})`);
+    assert(Number.isFinite(optBill) && Number.isFinite(realBill) && Number.isFinite(touBill) && optBill <= realBill + 1e-6 && touRun.exported === 0,
+        `battery foresight modes: optimal ($${optBill.toFixed(0)}) <= realistic ($${realBill.toFixed(0)}), tou ($${touBill.toFixed(0)}, 0 kWh exported)`);
 
     pending.push((async () => {
         const ctx = { year: back.year, plans: [flat, amberPlan], state: 'NSW', amberModel: model, solarSizes: [0], batterySizes: [0, 5], existing: { kwh: 10, kw: 5 }, battery: { rte: 0.9 } };
@@ -478,6 +478,122 @@ assert(plans.some((p) => p.config.tou && p.config.tou.free && p.config.tou.free.
         assert(near(check.readings.bill, real, 1e-6) && off(check.modelled.bill, real) < 0.05 && check.without.bill > check.modelled.bill + 300,
             `the check: readings $${check.readings.bill.toFixed(0)}, planner's battery $${check.modelled.bill.toFixed(0)}, without it $${check.without.bill.toFixed(0)}`);
     })());
+}
+
+// ---- Regression checks: net-metering, daily caps, demand shaving, clear-sky unwind, finance ----
+{
+    const year = Amber.planYear(amberYear('2026-09-30', 30), { channelTypes });
+    const model = Amber.amberPlannerModel(year, site, amberRates);
+    const cosZ = Amber.solarCosZenithSlots(year, -33.87, 151.21);
+
+    // 1. No simultaneous import & export in the same slot (even when sell > buy or in a free window).
+    const highEvFit = {
+        name: 'HighEveningFit',
+        config: {
+            rateType: 'tou', daily: 100, feedIn: 5, cl: 15,
+            tou: { free: { rate: 0, capKwh: 5, windows: [{ start: '11:00', end: '14:00' }] }, peak: { rate: 40, windows: [{ start: '16:00', end: '20:00' }] }, offpeak: { rate: 20 } },
+            feedInWindows: [{ rate: 35, start: '19:00', end: '21:00', capKwh: 4, overRate: 0 }]
+        }
+    };
+    const hiCard = Amber.planRateCard(year, highEvFit.config, 'NSW');
+    const hiPrices = Amber.plannerBatteryPrices(year, highEvFit, hiCard, model);
+    const hiSim = Amber.simulateBattery(year, Amber.plannerFlows(year, {}), hiPrices, { kwh: 20, kw: 15, rte: 0.9, wear: 2 });
+    let bothImpExp = 0;
+    for (let i = 0; i < year.n; i++) {
+        if (hiSim.imp[i] > 1e-6 && hiSim.exp[i] > 1e-6) bothImpExp += 1;
+    }
+    assert(bothImpExp === 0, 'battery never simultaneously imports and exports in the same slot');
+
+    // 2. Daily free-window cap is not overshot by grid charging, and capped FiT window is not overshot.
+    const freeOnlyFlows = { imp: new Float64Array(year.n).fill(0.2), exp: new Float64Array(year.n), cl: new Float64Array(year.n), expCap: null };
+    for (let i = 0; i < year.n; i++) if (hiCard.free[i]) freeOnlyFlows.imp[i] = 0;
+    const capSim = Amber.simulateBattery(year, freeOnlyFlows, hiPrices, { kwh: 20, kw: 15, rte: 0.9, wear: 2 });
+    let maxFreeDay = 0;
+    let maxFitWinDay = 0;
+    for (let d = 0; d < year.days; d++) {
+        let freeDay = 0;
+        let fitDay = 0;
+        for (let s = 0; s < 48; s++) {
+            const i = d * 48 + s;
+            if (hiCard.free[i]) freeDay += capSim.imp[i];
+            if (hiCard.expWin[i] === 0) fitDay += capSim.exp[i];
+        }
+        if (freeDay > maxFreeDay) maxFreeDay = freeDay;
+        if (fitDay > maxFitWinDay) maxFitWinDay = fitDay;
+    }
+    assert(maxFreeDay > 4.9 && maxFreeDay <= 5 + 1e-6 && maxFitWinDay <= 4 + 1e-6,
+        `daily caps respected without overshoot (max free ${maxFreeDay.toFixed(2)} <= 5 kWh, max FiT window ${maxFitWinDay.toFixed(2)} <= 4 kWh)`);
+
+    // 3. dayFeedInScale scales capped daytime feed-in windows too.
+    const cappedMidFit = {
+        name: 'CappedMidFit',
+        config: {
+            rateType: 'flat', flat: 30, daily: 100, feedIn: 2, cl: 15,
+            feedInWindows: [{ rate: 12, start: '00:00', end: '24:00', capKwh: 10, overRate: 4 }]
+        }
+    };
+    const prepFull = Amber.plannerPrepare({ year, plans: [cappedMidFit], state: 'NSW', amberModel: model });
+    const prepHalf = Amber.plannerPrepare({ year, plans: [cappedMidFit], state: 'NSW', amberModel: model, dayFeedInScale: 0.5 });
+    const billFull = Amber.plannerBill(prepFull, 'CappedMidFit', 0, 0);
+    const billHalf = Amber.plannerBill(prepHalf, 'CappedMidFit', 0, 0);
+    assert(billHalf > billFull + 50, `dayFeedInScale halves capped daytime feed-in windows ($${billFull.toFixed(0)} -> $${billHalf.toFixed(0)})`);
+
+    // 4. Demand peak-shaving actually cuts monthly demand peaks on a flat+demand plan.
+    const demPlan = {
+        name: 'FlatDemand',
+        config: { rateType: 'flat', flat: 25, daily: 100, feedIn: 5, cl: 15, demand: { e: true, r: 45, s: '16:00', f: '20:00', days: [1, 2, 3, 4, 5] } }
+    };
+    const demCard = Amber.planRateCard(year, demPlan.config, 'NSW');
+    const demImp = new Float64Array(year.n).fill(0.3);
+    for (let d = 0; d < year.days; d++) demImp[d * 48 + 36] = 4.0; // 8 kW spike at 18:00 every day
+    const demFlows = { imp: demImp, exp: new Float64Array(year.n), cl: new Float64Array(year.n), expCap: null };
+    const demBase = Amber.planCardCost(year, demCard, demFlows.imp, demFlows.exp, demFlows.cl);
+    const demSim = Amber.simulateBattery(year, demFlows, Amber.plannerBatteryPrices(year, demPlan, demCard, model), { kwh: 10, kw: 5, rte: 0.9, wear: 2 });
+    const demAfter = Amber.planCardCost(year, demCard, demSim.imp, demSim.exp, demFlows.cl);
+    assert(demAfter.demand < demBase.demand * 0.55 && demAfter.total < demBase.total - 300,
+        `demand peak-shaving slashes demand charges ($${demBase.demand.toFixed(0)} -> $${demAfter.demand.toFixed(0)})`);
+
+    // 5. Negative buy + negative sell with curtailment: curtail solar and grid-charge to earn money.
+    const negYear = { days: 1, n: 48 };
+    const negImp = new Float64Array(48);
+    const negExp = new Float64Array(48);
+    negExp[24] = 2.0; // midday solar
+    negImp[36] = 2.0; // evening load
+    const negBuy = new Float64Array(48).fill(30);
+    const negSell = new Float64Array(48).fill(5);
+    negBuy[24] = -15;
+    negSell[24] = -20;
+    const negPrices = { buy: negBuy, sell: negSell, shadow: new Float64Array(48), noGrid: new Uint8Array(48), curtailNegative: true };
+    const negSim = Amber.simulateBattery(negYear, { imp: negImp, exp: negExp, expCap: null }, negPrices, { kwh: 10, kw: 5, rte: 0.9, wear: 2 });
+    assert(negSim.gridCharged > 1.5 && negSim.curtailed >= 1.99 && negSim.exp[24] === 0,
+        `negative buy + negative sell curtails solar (${negSim.curtailed.toFixed(1)} kWh) and charges from grid (${negSim.gridCharged.toFixed(1)} kWh)`);
+
+    // 6. plannerUnwindBattery ignores single-day TMY clouds (uses monthly clear-sky ceiling).
+    const pvCloudy = new Float64Array(year.n);
+    for (let i = 0; i < year.n; i++) { const s = i % 48; if (s >= 18 && s < 30) pvCloudy[i] = 2.5; }
+    // Make day 150 completely overcast in TMY while real meter exported 2.5 kWh at noon.
+    for (let s = 18; s < 30; s++) pvCloudy[150 * 48 + s] = 0.05;
+    const clearExp = new Float64Array(year.n);
+    clearExp[150 * 48 + 24] = 2.5;
+    const clearYr = Object.assign({}, year, { imp: new Float64Array(year.n).fill(0.3), exp: clearExp });
+    clearYr.imp[150 * 48 + 24] = 0;
+    const unwCloud = Amber.plannerUnwindBattery(clearYr, { kwh: 10, kw: 5, rte: 0.9, solarKw: 8, pv: pvCloudy, cosZ });
+    assert(unwCloud.stats.toGrid < 1e-6, 'TMY cloudy day does not misclassify real sunny solar exports as battery sales');
+
+    // 7. Finance fixes: hardwareDecline drives battery replacement, no phantom solar inverter on battery-only,
+    //    IRR > 100% succeeds, and plannerWaitAYear escalates next year's savings.
+    const fDef = Amber.PLANNER_FINANCE_DEFAULTS;
+    const batOnlyOpt = { solarKw: 0, batteryKwh: 10, today: 3000, free: 3000, planOnly: 3000, solarOnly: 3000, batteryBills: [{ kwh: 0, bill: 3000 }, { kwh: 10, bill: 1500 }] };
+    const finDecl0 = Amber.plannerFinance(batOnlyOpt, Object.assign({}, fDef, { hardwareDecline: 0 }));
+    const finDecl10 = Amber.plannerFinance(batOnlyOpt, Object.assign({}, fDef, { hardwareDecline: 10 }));
+    assert(finDecl0.inverterBought === null && finDecl10.flows[12].spend < finDecl0.flows[12].spend - 3000,
+        `battery-only skips solar inverter replacement and honours hardwareDecline ($${finDecl0.flows[12].spend.toFixed(0)} vs $${finDecl10.flows[12].spend.toFixed(0)})`);
+    const fastOpt = { solarKw: 3, batteryKwh: 0, today: 5000, free: 5000, planOnly: 5000, solarOnly: 1000, batteryBills: [] };
+    const fastFin = Amber.plannerFinance(fastOpt, Object.assign({}, fDef, { solarFixed: 500, solarPerKw: 500, stcPerKw: 200 }));
+    assert(fastFin.irr != null && fastFin.irr > 1, `IRR > 100% is computed instead of returning null (${(fastFin.irr * 100).toFixed(0)}%)`);
+    const waitNoEsc = Amber.plannerWaitAYear(batOnlyOpt, Object.assign({}, fDef, { escalation: 0 }));
+    const waitEsc5 = Amber.plannerWaitAYear(batOnlyOpt, Object.assign({}, fDef, { escalation: 5 }));
+    assert(waitEsc5.change > waitNoEsc.change + 200, `plannerWaitAYear escalates next year's savings ($${waitNoEsc.change.toFixed(0)} vs $${waitEsc5.change.toFixed(0)})`);
 }
 
 Promise.all(pending).then(finish, (err) => { console.error(err); failed += 1; finish(); });

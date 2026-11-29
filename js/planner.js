@@ -15,6 +15,9 @@
 
     const SLOTS = 48;
     const DAYS = 365;
+    // Middle of the day for the feed-in check: 10am to 3pm NEM time (slots 20 to 29).
+    const DAY_FROM = 20;
+    const DAY_TO = 30;
     Amber.PLANNER_DAYS = DAYS;
 
     // ---------- The year of meter data ----------
@@ -317,7 +320,11 @@
                 const k = card.day[i] * 8 + w;
                 const sofar = used[k] || 0;
                 const within = Math.max(0, Math.min(exp[i], win.cap - sofar));
-                feedIn += within * win.rate + (exp[i] - within) * win.over;
+                const slot = i % SLOTS;
+                const scale = card.dayFeedInScale != null && slot >= DAY_FROM && slot < DAY_TO ? card.dayFeedInScale : 1;
+                const rate = win.rate > 0 ? win.rate * scale : win.rate;
+                const over = win.over > 0 ? win.over * scale : win.over;
+                feedIn += within * rate + (exp[i] - within) * over;
                 used[k] = sofar + exp[i];
             }
         }
@@ -573,26 +580,66 @@
         const imp = year.imp;
         const exp = year.exp;
         const cosZ = o.cosZ;
-        const pv = new Float64Array(n);
-        const pvMax = new Float64Array(n);
-        if (kw > 0) {
-            for (let i = 0; i < n; i++) {
-                pv[i] = o.pv[i];
-                // A bright day's output (a typical day × 1.6), never more than the panels' size.
-                pvMax[i] = cosZ[i] > 0 ? Math.min(kw * 0.5, 1.6 * pv[i] + 0.05) : 0;
-            }
-        }
-        // Panels making under a tenth of their size can't cover the home: the battery may be.
-        const dimLevel = Math.max(0.05, kw * 0.05);
-        const dim = (i) => pv[i] < dimLevel;
-
-        // The home's usual use for each month and half hour, from the half hours that bought power.
         const monthOf = new Uint8Array(year.days);
         for (let d = 0; d < year.days; d++) monthOf[d] = parseInt(year.dates[d].substring(5, 7), 10) - 1;
+        const pvMax = new Float64Array(n);
+        const pvClear = new Float64Array(n);
+        if (kw > 0) {
+            // Clear-sky envelope from the monthly peak per half-hour slot, so cloudy days in the
+            // typical weather year don't misclassify real sunny solar exports as battery sales.
+            const slotMax = new Float64Array(12 * SLOTS);
+            for (let i = 0; i < n; i++) {
+                const idx = monthOf[Math.floor(i / SLOTS)] * SLOTS + (i % SLOTS);
+                if (o.pv[i] > slotMax[idx]) slotMax[idx] = o.pv[i];
+            }
+            for (let i = 0; i < n; i++) {
+                const clear = slotMax[monthOf[Math.floor(i / SLOTS)] * SLOTS + (i % SLOTS)];
+                pvClear[i] = clear;
+                pvMax[i] = cosZ[i] > 0 ? Math.min(kw * 0.5, 1.6 * clear + 0.05) : 0;
+            }
+        }
+        // Panels making under a tenth of their size even on a clear day can't cover the home: the battery may be.
+        const dimLevel = Math.max(0.05, kw * 0.05);
+        const dim = (i) => pvClear[i] < dimLevel;
+
+        // Detect demand-shaving ceilings: either 3+ consecutive dark/dim slots holding the exact
+        // same non-zero import level, or a monthly demand-window ceiling hit 4+ times in that month.
+        const shaved = new Uint8Array(n);
+        for (let i = 0; i < n; ) {
+            if (!dim(i) || imp[i] < COVERED || exp[i] >= COVERED) { i += 1; continue; }
+            let j = i + 1;
+            while (j < n && dim(j) && imp[j] >= COVERED && exp[j] < COVERED && Math.abs(imp[j] - imp[i]) < 0.005) j += 1;
+            if (j - i >= 3) {
+                for (let t = i; t < j; t++) shaved[t] = 1;
+            }
+            i = j;
+        }
+        if (year.demandFlag) {
+            monthsOf(year).forEach((m) => {
+                const lo = m.startDay * SLOTS;
+                const hi = (m.endDay + 1) * SLOTS;
+                let ceil = 0;
+                for (let i = lo; i < hi; i++) {
+                    if (year.demandFlag[i] && imp[i] > ceil) ceil = imp[i];
+                }
+                if (ceil < COVERED) return;
+                let hits = 0;
+                for (let i = lo; i < hi; i++) {
+                    if (year.demandFlag[i] && Math.abs(imp[i] - ceil) < 0.005) hits += 1;
+                }
+                if (hits >= 4) {
+                    for (let i = lo; i < hi; i++) {
+                        if (year.demandFlag[i] && imp[i] >= COVERED && imp[i] <= ceil + 0.005) shaved[i] = 1;
+                    }
+                }
+            });
+        }
+
+        // The home's usual use for each month and half hour, from the half hours that bought power.
         const samples = Array.from({ length: 12 * SLOTS }, () => []);
         const all = [];
         for (let i = 0; i < n; i++) {
-            if (imp[i] >= COVERED && exp[i] < COVERED) {
+            if (imp[i] >= COVERED && exp[i] < COVERED && !shaved[i]) {
                 samples[monthOf[Math.floor(i / SLOTS)] * SLOTS + (i % SLOTS)].push(imp[i]);
                 all.push(imp[i]);
             }
@@ -604,16 +651,22 @@
         };
         const fallback = Number.isFinite(median(all)) ? median(all) : 0.3;
         const bySlot = Array.from({ length: SLOTS }, (_, s) => median([].concat(...Array.from({ length: 12 }, (__, m) => samples[m * SLOTS + s]))));
+        // When a slot is battery-covered all year (no uncovered samples at all), extrapolating from
+        // sleeping overnight baseload understates morning/evening peaks. Apply a mild residential
+        // diurnal prior ONLY to slots with zero uncovered observations across the whole year.
+        const diurnalPrior = (s) => (s >= 34 && s < 42 ? 3.2 : (s >= 14 && s < 18 ? 1.8 : 1));
         const usualTable = new Float64Array(12 * SLOTS);
         for (let m = 0; m < 12; m++) {
             for (let s = 0; s < SLOTS; s++) {
                 let v = median(samples[m * SLOTS + s]);
+                if (!Number.isFinite(v) && Number.isFinite(bySlot[s])) v = bySlot[s];
                 for (let k = 1; k <= 6 && !Number.isFinite(v); k++) {
                     const a = median(samples[m * SLOTS + ((s + k) % SLOTS)]);
                     const b = median(samples[m * SLOTS + ((s - k + SLOTS) % SLOTS)]);
-                    v = Number.isFinite(a) && Number.isFinite(b) ? (a + b) / 2 : Number.isFinite(a) ? a : b;
+                    const nb = Number.isFinite(a) && Number.isFinite(b) ? (a + b) / 2 : Number.isFinite(a) ? a : b;
+                    if (Number.isFinite(nb)) v = nb * diurnalPrior(s);
                 }
-                if (!Number.isFinite(v)) v = Number.isFinite(bySlot[s]) ? bySlot[s] : fallback;
+                if (!Number.isFinite(v)) v = fallback * diurnalPrior(s);
                 usualTable[m * SLOTS + s] = v;
             }
         }
@@ -625,9 +678,11 @@
         const covered = new Uint8Array(n);
         for (let i = 0; i < n; i++) {
             toGrid[i] = Math.min(P, Math.max(0, exp[i] - pvMax[i]));
-            if (dim(i) && imp[i] < COVERED && toGrid[i] < P) covered[i] = 1;
+            if (dim(i) && (imp[i] < COVERED || shaved[i]) && toGrid[i] < P) covered[i] = 1;
         }
         // A day at a time, 09:00 to 09:00 NEM: an evening and the night after go with the day's charging.
+        const chargePrice = o.buyPrices || year.amberImp;
+        const spikeMin = Math.min(P * 0.45, 0.75);
         const starts = [0];
         for (let d = 0; d < year.days; d++) if (d * SLOTS + 18 > 0 && d * SLOTS + 18 < n) starts.push(d * SLOTS + 18);
         starts.push(n);
@@ -640,17 +695,23 @@
             let spilled = false;
             let firstCovered = -1;
             let ranOut = false;
+            const dayPrices = [];
+            for (let i = a; i < b; i++) dayPrices.push(chargePrice[i]);
+            const dayMedPrice = median(dayPrices);
+            let gridChg = 0;
             for (let i = a; i < b; i++) {
+                const isGridSpike = !toGrid[i] && !covered[i] && imp[i] - usual(i) >= spikeMin && chargePrice[i] <= dayMedPrice;
+                if (isGridSpike) gridChg += Math.min(P, imp[i] - usual(i));
                 grid += toGrid[i];
                 if (covered[i]) {
                     usualSum += Math.min(P - toGrid[i], usual(i));
                     if (firstCovered < 0) firstCovered = i;
-                } else if (firstCovered >= 0 && dim(i) && imp[i] >= COVERED && cosZ[i] < 0) {
+                } else if (firstCovered >= 0 && dim(i) && imp[i] >= COVERED && cosZ[i] < 0 && !isGridSpike) {
                     ranOut = true;
                 }
                 if (kw > 0 && cosZ[i] > 0.05 && exp[i] - toGrid[i] > COVERED) spilled = true;
             }
-            days.push({ a, b, grid, usualSum, full: kw > 0 ? spilled : true, ranOut, month: monthOf[Math.min(year.days - 1, Math.floor(a / SLOTS))] });
+            days.push({ a, b, grid, gridChg, dayMedPrice, usualSum, full: kw > 0 ? spilled : true, ranOut, month: monthOf[Math.min(year.days - 1, Math.floor(a / SLOTS))] });
         }
         // On days it filled up (solar spilling to the grid) and then ran flat (buying again at night),
         // it gave out a whole battery: those days say how far the usual use understates the evenings
@@ -659,7 +720,8 @@
         const allRatios = [];
         days.forEach((day) => {
             if (day.full && day.ranOut && day.usualSum > 0.5) {
-                const r = Math.max(0, B * eta - day.grid) / day.usualSum;
+                const capDayOut = Math.min(1.5 * B * eta, B * eta + day.gridChg * rte);
+                const r = Math.max(0, capDayOut - day.grid) / day.usualSum;
                 ratios[day.month].push(r);
                 allRatios.push(r);
             }
@@ -670,7 +732,8 @@
         const homeRoom = new Float64Array(n);
         const homeWeight = new Float64Array(n);
         days.forEach((day) => {
-            const room = Math.max(0, B * eta - day.grid);
+            const capDayOut = Math.min(1.5 * B * eta, B * eta + day.gridChg * rte);
+            const room = Math.max(0, capDayOut - day.grid);
             const ratio = clampRatio(Number.isFinite(median(ratios[day.month])) ? median(ratios[day.month]) : yearRatio);
             day.home = day.full && day.ranOut ? room : Math.min(room, ratio * day.usualSum);
             const idx = [];
@@ -707,25 +770,62 @@
             }
             let need = (home + grid) / rte;
             if (need <= 1e-9) continue;
-            // Solar that would otherwise have gone to the grid: daylight, nothing bought, not selling.
-            const sunny = [];
+            // First, strip unmistakable cheap grid-charging spikes (e.g. free windows or cheap
+            // Amber slots) before blaming all charging on solar.
+            const dayMedPrice = days[k].dayMedPrice;
+            const gridSpike = [];
             for (let i = a; i < b; i++) {
-                if (kw > 0 && pv[i] > 0 && imp[i] < COVERED && !toGrid[i] && !toHome[i]) {
-                    solarRoom[i] = Math.min(P, Math.max(0, pvMax[i] - exp[i]));
-                    sunny.push(i);
+                if (!toGrid[i] && !toHome[i] && imp[i] - usual(i) >= spikeMin && chargePrice[i] <= dayMedPrice) {
+                    gridRoom[i] = Math.min(P, imp[i] - usual(i));
+                    gridSpike.push(i);
                 }
             }
-            need = spread(need, sunny, pv, solarRoom, fromSolar);
-            // Then the grid: half hours that bought more than usual, cheapest first.
+            gridSpike.sort((x, y) => (chargePrice[x] - chargePrice[y]) || (x - y));
+            for (let j = 0; j < gridSpike.length && need > 1e-9; j++) {
+                const take = Math.min(need, gridRoom[gridSpike[j]]);
+                fromGrid[gridSpike[j]] += take;
+                need -= take;
+            }
+            // Solar that would otherwise have gone to the grid: daylight, nothing bought, not selling.
+            // Prefer the cheapest / negative-priced solar slots first when feed-in prices vary
+            // through the day (an Amber battery soaks up cheap/negative midday solar first).
+            const sellPrice = o.sellPrices;
+            const slotSell = (i) => (sellPrice ? sellPrice[i] : (Number.isFinite(year.amberExp[i]) ? -year.amberExp[i] : 0));
+            const sunny = [];
+            let minSolP = Infinity;
+            let maxSolP = -Infinity;
+            for (let i = a; i < b; i++) {
+                if (kw > 0 && pvClear[i] > 0 && imp[i] < COVERED && !toGrid[i] && !toHome[i]) {
+                    solarRoom[i] = Math.min(P, Math.max(0, pvMax[i] - exp[i]));
+                    if (solarRoom[i] > 1e-9) {
+                        sunny.push(i);
+                        const sp = slotSell(i);
+                        if (sp < minSolP) minSolP = sp;
+                        if (sp > maxSolP) maxSolP = sp;
+                    }
+                }
+            }
+            if (maxSolP - minSolP > 1e-6) {
+                sunny.sort((x, y) => (slotSell(x) - slotSell(y)) || (x - y));
+                for (let j = 0; j < sunny.length && need > 1e-9; j++) {
+                    const idxS = sunny[j];
+                    const take = Math.min(need, solarRoom[idxS]);
+                    fromSolar[idxS] += take;
+                    need -= take;
+                }
+            } else {
+                need = spread(need, sunny, pvClear, solarRoom, fromSolar);
+            }
+            // Then any remaining grid charging: half hours that bought more than usual, cheapest first.
             if (need > 1e-9) {
                 const extra = [];
                 for (let i = a; i < b; i++) {
                     if (!toGrid[i] && !toHome[i] && imp[i] > usual(i) + COVERED) {
-                        gridRoom[i] = Math.min(P - fromSolar[i], imp[i] - usual(i));
-                        if (gridRoom[i] > 0) extra.push(i);
+                        gridRoom[i] = Math.min(P - fromSolar[i] - fromGrid[i], imp[i] - usual(i) - fromGrid[i]);
+                        if (gridRoom[i] > 1e-9) extra.push(i);
                     }
                 }
-                extra.sort((x, y) => (year.amberImp[x] - year.amberImp[y]) || (x - y));
+                extra.sort((x, y) => (chargePrice[x] - chargePrice[y]) || (x - y));
                 for (let j = 0; j < extra.length && need > 1e-9; j++) {
                     const take = Math.min(need, gridRoom[extra[j]]);
                     fromGrid[extra[j]] += take;
@@ -890,38 +990,54 @@
 
     /**
      * Prices a battery sees under a plan: buy and sell (c/kWh, sell = what an export earns), the
-     * daily caps of free and feed-in windows, and the demand window. Demand charges are spread over
-     * the window's slots as an extra price per kWh (shadow), so the battery favours covering them,
-     * and the battery never charges from the grid inside the window.
+     * daily caps of free and feed-in windows, and the monthly demand window (with its true
+     * marginal c/kWh cost of raising the month's peak). The battery never charges from the grid
+     * inside a demand window.
      */
     Amber.plannerBatteryPrices = function (year, plan, card, model) {
         const n = year.n;
-        const p = { buy: new Float64Array(n), sell: new Float64Array(n), shadow: new Float64Array(n), noGrid: new Uint8Array(n) };
+        const p = {
+            buy: new Float64Array(n), sell: new Float64Array(n), shadow: new Float64Array(n),
+            noGrid: new Uint8Array(n), demandSlot: new Uint8Array(n), demandMarginal: new Float64Array(n),
+            monthOf: new Int16Array(year.days)
+        };
+        const months = monthsOf(year);
+        months.forEach((m, mi) => {
+            for (let d = m.startDay; d <= m.endDay; d++) p.monthOf[d] = mi;
+        });
         if (plan.amber) {
             for (let i = 0; i < n; i++) { p.buy[i] = year.amberImp[i]; p.sell[i] = -year.amberExp[i]; }
             p.curtailNegative = true;
-            monthsOf(year).forEach((m) => {
-                let slots = 0;
-                const days = new Set();
-                for (let i = m.startDay * SLOTS; i < (m.endDay + 1) * SLOTS; i++) if (year.demandFlag[i]) { slots += 1; days.add(Math.floor(i / SLOTS)); }
-                if (!slots) return;
-                const rate = Amber.demandCentsFor(model.rates, m.key) || 0;
-                const shadow = rate * 2 * days.size / slots;
-                for (let i = m.startDay * SLOTS; i < (m.endDay + 1) * SLOTS; i++) if (year.demandFlag[i]) { p.shadow[i] = shadow; p.noGrid[i] = 1; }
+            months.forEach((m) => {
+                const rate = Amber.demandCentsFor(model.rates, m.key);
+                const c = rate != null ? rate : Amber.DEFAULT_AMBER_DEMAND_CENTS;
+                const marginal = c * 2 * (m.endDay - m.startDay + 1);
+                for (let i = m.startDay * SLOTS; i < (m.endDay + 1) * SLOTS; i++) {
+                    if (year.demandFlag[i]) {
+                        p.demandSlot[i] = 1;
+                        p.demandMarginal[i] = marginal;
+                        p.noGrid[i] = 1;
+                    }
+                }
             });
             return p;
         }
         p.buy.set(card.imp);
         p.sell.set(card.exp);
+        if (card.day) p.day = card.day;
+        if (card.dayFeedInScale != null) p.dayFeedInScale = card.dayFeedInScale;
         if (card.free) { p.free = card.free; p.alt = card.alt; p.freeCap = card.freeCap; }
         if (card.expWin) { p.expWin = card.expWin; p.expWindows = card.expWindows; }
         if (card.demandSlot) {
-            monthsOf(year).forEach((m) => {
-                let slots = 0;
-                for (let i = m.startDay * SLOTS; i < (m.endDay + 1) * SLOTS; i++) if (card.demandSlot[i]) slots += 1;
-                if (!slots) return;
-                const shadow = card.demandRate * 2 * (card.demandDays[m.key] || 0) / slots;
-                for (let i = m.startDay * SLOTS; i < (m.endDay + 1) * SLOTS; i++) if (card.demandSlot[i]) { p.shadow[i] = shadow; p.noGrid[i] = 1; }
+            months.forEach((m) => {
+                const marginal = card.demandRate * 2 * (card.demandDays[m.key] || 0);
+                for (let i = m.startDay * SLOTS; i < (m.endDay + 1) * SLOTS; i++) {
+                    if (card.demandSlot[i]) {
+                        p.demandSlot[i] = 1;
+                        p.demandMarginal[i] = marginal;
+                        p.noGrid[i] = 1;
+                    }
+                }
             });
         }
         return p;
@@ -939,15 +1055,12 @@
      * Run a battery through the year under one plan's prices, half hour by half hour.
      * battery: { kwh (usable), kw (charge/discharge power), rte (round trip, 0–1), wear (c/kWh discharged) }.
      *
-     * Each day it tries a few strategies and keeps the cheapest: cover the home whenever the import
-     * price is at least θ and sell to the grid whenever an export earns at least θ; soak up solar that
-     * would export for less than it's worth stored; and, in a half hour it isn't discharging, charge
-     * from the grid when the price is at most φ (free windows, super off-peak, cheap Amber prices).
-     * It starts the year empty. The day's prices are taken as known
-     * in the morning (fixed plans; Amber's forecasts). Energy left at midnight is valued at the
-     * cheapest way to refill it the next day. On Amber, solar is switched off when exports would
-     * cost money and the battery is full (SmartShift does this).
-     * Returns new import/export arrays and the battery's year: charged, discharged, cycles.
+     * Each day it searches charge/discharge thresholds (θ, φ) — refined into separate AM/PM
+     * regimes on volatile wholesale plans — and commits the cheapest schedule: shave monthly
+     * demand peaks via water-filling, cover load when buy >= θ, export when sell >= θ (never
+     * importing and exporting in the same slot), store solar when sell < θ·RTE, and charge from
+     * the grid when buy <= φ (respecting daily free-window and feed-in-window caps in the plan's
+     * clock). Energy left at midnight is valued at the cheapest way to refill it the next day.
      */
     Amber.simulateBattery = function (year, flows, prices, battery) {
         const B = battery && battery.kwh > 0 ? battery.kwh : 0;
@@ -967,21 +1080,25 @@
         const sell = prices.sell;
         const shadow = prices.shadow;
         let E = 0;
+        let capDay = -1;
+        let capFreeUsed = 0;
+        const capWinUsed = [0, 0, 0, 0, 0, 0, 0, 0];
+        let curMonth = -1;
+        let monthPeak = 0;
 
-        function staticBuy(i) { return buy[i] + shadow[i]; }
-
-        // In 'realistic' mode (imperfect forecasts), wholesale spikes (>60 c/kWh) are seen with
-        // dampened certainty when picking daily thresholds, and 8% of the battery is held as a reserve.
-        function expectedSell(i) {
-            const s = sell[i];
-            if (foresight === 'realistic' && s > 60) return 60 + (s - 60) * 0.65;
-            if (foresight === 'tou') return Math.min(s, 30);
-            return s;
+        function percBuy(v) {
+            return foresight === 'realistic' && v > 60 ? 60 + (v - 60) * 0.75 : v;
         }
-        function expectedBuy(i) {
-            const b = staticBuy(i);
-            if (foresight === 'realistic' && b > 60) return 60 + (b - 60) * 0.75;
-            return b;
+        function percSell(v) {
+            if (foresight === 'tou') return -Infinity;
+            return foresight === 'realistic' && v > 60 ? 60 + (v - 60) * 0.65 : v;
+        }
+        function percSellOpp(v) {
+            if (prices.curtailNegative && v < 0) return 0;
+            return foresight === 'realistic' && v > 60 ? 60 + (v - 60) * 0.65 : v;
+        }
+        function evalSell(v) {
+            return foresight === 'realistic' && v > 60 ? 60 + (v - 60) * 0.65 : v;
         }
 
         function terminalValue(d) {
@@ -989,65 +1106,194 @@
             let refill = Infinity;
             let best = -Infinity;
             for (let i = day * SLOTS; i < (day + 1) * SLOTS; i++) {
-                const b = expectedBuy(i);
-                if (!prices.noGrid[i]) refill = Math.min(refill, buy[i] / eta);
-                if (spare[i] > 0) refill = Math.min(refill, expectedSell(i) / eta);
-                best = Math.max(best, b * eta);
+                const bVal = percBuy(buy[i] + shadow[i]);
+                if (!prices.noGrid[i]) refill = Math.min(refill, percBuy(buy[i]) / eta);
+                if (spare[i] > 0) refill = Math.min(refill, percSellOpp(sell[i]) / eta);
+                best = Math.max(best, bVal * eta);
             }
             if (!Number.isFinite(refill)) refill = best;
             return Math.min(refill, best);
         }
 
-        // One day under thresholds (θ, φ). commit = write the flows; returns the objective or end energy.
-        function runDay(d, E0, theta, phi, vEnd, commit) {
+        // Lowest flat demand-window peak >= floorPeak achievable today with the battery's usable energy.
+        function waterFillPeak(d, floorPeak) {
+            let maxImp = floorPeak;
+            let maxMarginal = 0;
+            let minPoss = floorPeak;
+            const dSlots = [];
+            for (let i = d * SLOTS; i < (d + 1) * SLOTS; i++) {
+                if (prices.demandSlot && prices.demandSlot[i]) {
+                    const dm = prices.demandMarginal ? prices.demandMarginal[i] : 0;
+                    if (dm > maxMarginal) maxMarginal = dm;
+                    if (flows.imp[i] > floorPeak) {
+                        dSlots.push(i);
+                        if (flows.imp[i] > maxImp) maxImp = flows.imp[i];
+                        if (flows.imp[i] - P > minPoss) minPoss = flows.imp[i] - P;
+                    }
+                }
+            }
+            if (!dSlots.length || !(maxMarginal > 0)) return { targetPeak: Infinity, demandWeight: 0 };
+            const availCap = Math.max(0, B - reserve) * eta;
+            let lo = minPoss;
+            let hi = maxImp;
+            if (lo < hi) {
+                for (let step = 0; step < 16; step++) {
+                    const mid = (lo + hi) / 2;
+                    let needE = 0;
+                    for (let j = 0; j < dSlots.length; j++) {
+                        const diff = flows.imp[dSlots[j]] - mid;
+                        if (diff > 0) needE += diff;
+                    }
+                    if (needE <= availCap) hi = mid; else lo = mid;
+                }
+            }
+            return { targetPeak: hi, demandWeight: maxMarginal };
+        }
+
+        // One day under thresholds (θ, φ). commit = write flows and advance cap/month state.
+        function runDay(d, E0, theta, phi, vEnd, commit, targetPeak, floorPeak, demandWeight) {
             let e = E0;
             let cost = 0;
-            let freeUsed = 0;
-            const winUsed = [0, 0, 0, 0, 0, 0, 0, 0];
-            for (let i = d * SLOTS; i < (d + 1) * SLOTS; i++) {
+            let curDay = capDay;
+            let freeUsed = capFreeUsed;
+            const winUsed = capWinUsed.slice();
+            let dayPeak = floorPeak;
+            const dayStart = d * SLOTS;
+            for (let i = dayStart; i < dayStart + SLOTS; i++) {
+                const slot = i - dayStart;
+                if (prices.day) {
+                    if (prices.day[i] !== curDay) {
+                        curDay = prices.day[i];
+                        freeUsed = 0;
+                        winUsed.fill(0);
+                    }
+                } else if (slot === 0) {
+                    freeUsed = 0;
+                    winUsed.fill(0);
+                }
                 let im = flows.imp[i];
                 let ex = spare[i];
-                let b = buy[i];
-                if (prices.free && prices.free[i] && freeUsed >= prices.freeCap) b = prices.alt[i];
-                b += shadow[i];
-                let s = sell[i];
+                const hasFree = !!(prices.free && prices.free[i]);
+                const freeLeft = hasFree ? Math.max(0, prices.freeCap - freeUsed) : 0;
+                const bBase = buy[i] + shadow[i];
+                const bAlt = hasFree ? prices.alt[i] + shadow[i] : bBase;
                 let w = -1;
+                let sIn = sell[i];
+                let sOver = sell[i];
+                let winLeft = Infinity;
                 if (prices.expWin && prices.expWin[i] >= 0) {
                     w = prices.expWin[i];
                     const win = prices.expWindows[w];
-                    s = winUsed[w] < win.cap ? win.rate : win.over;
+                    const scale = prices.dayFeedInScale != null && slot >= DAY_FROM && slot < DAY_TO ? prices.dayFeedInScale : 1;
+                    sIn = win.rate > 0 ? win.rate * scale : win.rate;
+                    sOver = win.over > 0 ? win.over * scale : win.over;
+                    winLeft = Math.max(0, win.cap - winUsed[w]);
                 }
-                const sPerceived = commit ? (foresight === 'tou' ? -Infinity : (foresight === 'realistic' && s > 80 ? 80 + (s - 80) * 0.7 : s)) : expectedSell(i);
+                const bBaseP = percBuy(bBase);
+                const bAltP = percBuy(bAlt);
+                const sInP = percSell(sIn);
+                const sOverP = percSell(sOver);
+                const sInOpp = percSellOpp(sIn);
+                const sOverOpp = percSellOpp(sOver);
+
                 // Charging and discharging share the power limit (a half hour can hold both).
                 let power = P;
                 let toLoad = 0;
                 let toGrid = 0;
                 let chg = 0;
                 let grid = 0;
-                const avail = Math.max(0, e - reserve);
-                if (im > 0 && b >= theta && avail > 0) {
-                    toLoad = Math.min(im, avail * eta, power);
-                    im -= toLoad;
-                    power -= toLoad;
-                    e -= toLoad / eta;
+                let curtail = 0;
+
+                // 1a. Demand peak-shaving priority above the water-filled target peak.
+                if (demandWeight > 0 && prices.demandSlot && prices.demandSlot[i] && im > targetPeak) {
+                    const availD = Math.max(0, e - reserve);
+                    const bDem = (hasFree && im > freeLeft ? bAltP : bBaseP) + demandWeight;
+                    if (bDem >= theta && availD > 0 && power > 0) {
+                        const d1 = Math.min(im - targetPeak, availD * eta, power);
+                        toLoad += d1;
+                        im -= d1;
+                        power -= d1;
+                        e -= d1 / eta;
+                    }
                 }
+                // 1b. Cover over-cap load in a free window if its over-cap rate exceeds θ.
+                if (hasFree && im > freeLeft && bAltP >= theta && power > 0) {
+                    const availO = Math.max(0, e - reserve);
+                    if (availO > 0) {
+                        const d2 = Math.min(im - freeLeft, availO * eta, power);
+                        toLoad += d2;
+                        im -= d2;
+                        power -= d2;
+                        e -= d2 / eta;
+                    }
+                }
+                // 1c. Cover remaining load if buy price >= θ.
+                if (im > 0 && bBaseP >= theta && power > 0) {
+                    const availL = Math.max(0, e - reserve);
+                    if (availL > 0) {
+                        const d3 = Math.min(im, availL * eta, power);
+                        toLoad += d3;
+                        im -= d3;
+                        power -= d3;
+                        e -= d3 / eta;
+                    }
+                }
+                // 2. Export to grid when sell >= θ (respecting export cap, FiT cap, and net-metering:
+                //    never simultaneously import and export in the same half hour).
                 const availGrid = Math.max(0, e - reserve);
-                if (sPerceived >= theta && power > 0 && availGrid > 0) {
-                    const maxGrid = foresight === 'realistic' && s > 60 ? power * 0.85 : power;
-                    toGrid = Math.min(availGrid * eta, maxGrid, cap ? Math.max(0, cap[i] - ex) : maxGrid);
-                    ex += toGrid;
-                    power -= toGrid;
-                    e -= toGrid / eta;
+                if (power > 0 && availGrid > 0) {
+                    const maxP = foresight === 'realistic' && Math.max(sIn, sOver) > 60 ? power * 0.85 : power;
+                    const capRoom = cap ? Math.max(0, cap[i] - ex) : Infinity;
+                    const winForGrid = w >= 0 ? Math.max(0, winLeft - ex) : Infinity;
+                    const wantGrid = sOverP >= theta
+                        ? Math.min(maxP, capRoom)
+                        : (sInP >= theta ? Math.min(maxP, capRoom, winForGrid) : 0);
+                    if (wantGrid > 0) {
+                        if (im <= 1e-9) {
+                            toGrid = Math.min(availGrid * eta, wantGrid);
+                            ex += toGrid;
+                            power -= toGrid;
+                            e -= toGrid / eta;
+                        } else if (availGrid * eta > im && maxP > im) {
+                            const extraG = Math.min(availGrid * eta - im, maxP - im, wantGrid);
+                            const sellRef = sOverP >= theta ? sOverP : sInP;
+                            if (extraG > 1e-9 && (bBaseP * im + sellRef * extraG) / (im + extraG) >= theta) {
+                                toLoad += im;
+                                power -= im;
+                                e -= im / eta;
+                                im = 0;
+                                toGrid = extraG;
+                                ex += toGrid;
+                                power -= toGrid;
+                                e -= toGrid / eta;
+                            }
+                        }
+                    }
                 }
-                // Power over the export limit would be thrown away: store it whatever the price.
+                // 3. When both buy and sell are negative (and curtailment is available), curtail
+                //    solar so grid charging can earn money instead of storing 0-value solar.
+                if (prices.curtailNegative && sIn < 0 && sOver < 0 && ex > 0 && !toLoad && !toGrid && !prices.noGrid[i] && bBaseP < 0 && bBaseP <= phi) {
+                    curtail += ex;
+                    ex = 0;
+                }
+                // 4a. Power over the export limit would be thrown away: store it whatever the price.
                 if (cap && ex > cap[i] && !toLoad && !toGrid && power > 0) {
-                    const free = Math.min(ex - cap[i], power, (B - e) / eta);
-                    chg += free;
-                    ex -= free;
-                    power -= free;
-                    e += free * eta;
+                    const freeS = Math.min(ex - cap[i], power, (B - e) / eta);
+                    chg += freeS;
+                    ex -= freeS;
+                    power -= freeS;
+                    e += freeS * eta;
                 }
-                if (ex > 0 && !toGrid && s < theta * rte && power > 0) {
+                // 4b. Store solar above a feed-in window's cap if its over-cap rate < θ·RTE.
+                if (w >= 0 && ex > winLeft && !toGrid && sOverOpp < theta * rte && power > 0) {
+                    const overS = Math.min(ex - winLeft, power, (B - e) / eta);
+                    chg += overS;
+                    ex -= overS;
+                    power -= overS;
+                    e += overS * eta;
+                }
+                // 4c. Store remaining solar if its export value < θ·RTE.
+                if (ex > 0 && !toGrid && sInOpp < theta * rte && power > 0) {
                     const more = Math.min(ex, power, (B - e) / eta);
                     chg += more;
                     ex -= more;
@@ -1056,17 +1302,59 @@
                 }
                 let limited = 0;
                 if (cap && ex > cap[i]) { limited = ex - cap[i]; ex = cap[i]; }
-                if (b <= phi && !toLoad && !toGrid && !prices.noGrid[i] && power > 0) {
-                    grid = Math.min(power, (B - e) / eta);
-                    im += grid;
-                    e += grid * eta;
+                // 5. Charge from the grid when buy <= φ (never while exporting, and clamped to
+                //    remaining free-window headroom if the over-cap rate exceeds φ).
+                if (ex <= 1e-9 && !toLoad && !toGrid && !prices.noGrid[i] && power > 0) {
+                    const roomE = Math.min(power, (B - e) / eta);
+                    if (hasFree) {
+                        const freeForGrid = Math.max(0, freeLeft - im);
+                        if (bAltP <= phi) grid = roomE;
+                        else if (bBaseP <= phi) grid = Math.min(roomE, freeForGrid);
+                    } else if (bBaseP <= phi) {
+                        grid = roomE;
+                    }
+                    if (grid > 0) {
+                        im += grid;
+                        e += grid * eta;
+                    }
                 }
                 const dis = toLoad + toGrid;
-                let curtail = 0;
-                if (prices.curtailNegative && s < 0 && ex > 0) { curtail = ex; ex = 0; }
-                if (prices.free && prices.free[i]) freeUsed += im;
-                if (w >= 0) winUsed[w] += ex;
-                cost += b * im - s * ex + wear * dis;
+                // 6. Curtail remaining negative-priced exports when allowed.
+                if (prices.curtailNegative && ex > 0) {
+                    if (w >= 0) {
+                        const withinW = Math.min(ex, winLeft);
+                        const overW = ex - withinW;
+                        if (sOver < 0 && overW > 0) { curtail += overW; ex -= overW; }
+                        if (sIn < 0 && withinW > 0) { curtail += withinW; ex -= withinW; }
+                    } else if (sIn < 0) {
+                        curtail += ex;
+                        ex = 0;
+                    }
+                }
+                if (demandWeight > 0 && prices.demandSlot && prices.demandSlot[i] && im > dayPeak) dayPeak = im;
+                // Objective cost: in 'realistic' mode, threshold search scores against dampened
+                // forecast prices rather than peeking at exact realized spikes.
+                const bBaseC = commit ? bBase : bBaseP;
+                const bAltC = commit ? bAlt : bAltP;
+                const sInC = commit ? sIn : evalSell(sIn);
+                const sOverC = commit ? sOver : evalSell(sOver);
+                let impCost;
+                if (hasFree) {
+                    const withinF = Math.max(0, Math.min(im, freeLeft));
+                    impCost = withinF * bBaseC + (im - withinF) * bAltC;
+                    freeUsed += im;
+                } else {
+                    impCost = im * bBaseC;
+                }
+                let expRev;
+                if (w >= 0) {
+                    const withinW = Math.max(0, Math.min(ex, winLeft));
+                    expRev = withinW * sInC + (ex - withinW) * sOverC;
+                    winUsed[w] += ex;
+                } else {
+                    expRev = ex * sInC;
+                }
+                cost += impCost - expRev + wear * dis;
                 if (commit) {
                     imp[i] = im;
                     exp[i] = ex;
@@ -1078,29 +1366,329 @@
                     out.limited += limited;
                 }
             }
-            return commit ? e : cost - vEnd * e;
+            if (commit) {
+                capDay = curDay;
+                capFreeUsed = freeUsed;
+                for (let j = 0; j < 8; j++) capWinUsed[j] = winUsed[j];
+                monthPeak = dayPeak;
+                return e;
+            }
+            if (demandWeight > 0 && dayPeak > floorPeak) cost += (dayPeak - floorPeak) * demandWeight;
+            return cost - vEnd * e;
+        }
+
+        // Exact continuous 1D convex dynamic program (slope-tracking) for volatile wholesale plans
+        // in optimal mode (no daily cap windows). Zero SoC quantization error, zero accidental
+        // discharge overshoot, and ~10x faster than grid DP. Looks into the next day's midday solar
+        // so overnight energy is valued accurately, while committing only today's 48 slots.
+        const DP_LOOKAHEAD = 28;
+
+        // Build convex marginal-cost segments for slot i:
+        //   disSegs: ordered from u=0 leftward (highest discharge value first, total <= P/eta)
+        //   chgSegs: ordered from u=0 rightward (cheapest charge cost first, total <= P*eta)
+        //   curtailForGrid: true when negative solar should be curtailed to charge from negative grid
+        function slotSegments(i, dem, targetPeak, demandWeight) {
+            const im0 = flows.imp[i];
+            const ex0 = spare[i];
+            const b = buy[i] + shadow[i];
+            const s = sell[i];
+            const noG = prices.noGrid[i];
+            const lim = cap ? cap[i] : Infinity;
+            const disSegs = [];
+            let disLeft = P / eta;
+
+            // Discharge segments (u < 0): demand excess -> load -> grid export.
+            const disB = (b - wear) * eta;
+            const disS = (s - wear) * eta;
+            const excess = dem && im0 > targetPeak ? im0 - targetPeak : 0;
+            if (excess > 1e-9 && disLeft > 1e-9) {
+                const w1 = Math.min(disLeft, excess / eta);
+                disSegs.push({ s: (b + demandWeight - wear) * eta, w: w1 });
+                disLeft -= w1;
+            }
+            const restLoad = im0 - excess;
+            if (restLoad > 1e-9 && disLeft > 1e-9) {
+                const w2 = Math.min(disLeft, restLoad / eta);
+                disSegs.push({ s: disB, w: w2 });
+                disLeft -= w2;
+            }
+            const expRoom = Math.max(0, lim - ex0);
+            if (expRoom > 1e-9 && disLeft > 1e-9) {
+                const w3 = Math.min(disLeft, expRoom / eta);
+                if (disSegs.length && disS > disSegs[disSegs.length - 1].s) {
+                    // Rare sell > buy with existing load: blend into convex envelope (net-meter rule).
+                    let totW = w3;
+                    let totVal = disS * w3;
+                    while (disSegs.length && totVal / totW > disSegs[disSegs.length - 1].s) {
+                        const prev = disSegs.pop();
+                        totW += prev.w;
+                        totVal += prev.s * prev.w;
+                    }
+                    disSegs.push({ s: totVal / totW, w: totW });
+                } else {
+                    disSegs.push({ s: disS, w: w3 });
+                }
+            }
+
+            // Charge segments (u > 0): clipped/curtailed solar -> exportable solar -> grid.
+            const chgSegs = [];
+            let chgLeft = P * eta;
+            const curtailForGrid = !!(prices.curtailNegative && s < 0 && b < 0 && !noG && ex0 > 0);
+            if (curtailForGrid) {
+                chgSegs.push({ s: b / eta, w: chgLeft });
+            } else {
+                const clipped = ex0 > lim ? ex0 - lim : 0;
+                const expSolar = ex0 - clipped;
+                if (clipped > 1e-9 && chgLeft > 1e-9) {
+                    const w1 = Math.min(chgLeft, clipped * eta);
+                    chgSegs.push({ s: 0, w: w1 });
+                    chgLeft -= w1;
+                }
+                if (expSolar > 1e-9 && chgLeft > 1e-9) {
+                    const solSlope = prices.curtailNegative && s < 0 ? 0 : s / eta;
+                    const w2 = Math.min(chgLeft, expSolar * eta);
+                    chgSegs.push({ s: solSlope, w: w2 });
+                    chgLeft -= w2;
+                }
+                if (!noG && chgLeft > 1e-9) {
+                    const gridSlope = b / eta;
+                    if (chgSegs.length && gridSlope < chgSegs[chgSegs.length - 1].s) {
+                        // Rare buy < sell while exporting: blend solar + grid into convex envelope.
+                        let totW = chgLeft;
+                        let totVal = gridSlope * chgLeft;
+                        while (chgSegs.length && totVal / totW < chgSegs[chgSegs.length - 1].s) {
+                            const prev = chgSegs.pop();
+                            totW += prev.w;
+                            totVal += prev.s * prev.w;
+                        }
+                        chgSegs.push({ s: totVal / totW, w: totW });
+                    } else {
+                        chgSegs.push({ s: gridSlope, w: chgLeft });
+                    }
+                }
+            }
+            // Ensure discharge slope <= charge slope at u=0 (convexity).
+            if (disSegs.length && chgSegs.length && disSegs[0].s > chgSegs[0].s) {
+                const capS = chgSegs[0].s;
+                for (let k = 0; k < disSegs.length; k++) if (disSegs[k].s > capS) disSegs[k].s = capS;
+            }
+            return { disSegs, chgSegs, curtailForGrid };
+        }
+
+        // Merge two ascending-slope segment lists and clip to [skipLeft, skipLeft + B].
+        function convolveAndClip(vSegs, tSegs, skipLeft) {
+            const outSegs = [];
+            let a = 0;
+            let c = 0;
+            let pos = 0;
+            const endPos = skipLeft + B;
+            while ((a < vSegs.length || c < tSegs.length) && pos < endPos - 1e-12) {
+                let seg;
+                if (c >= tSegs.length || (a < vSegs.length && vSegs[a].s <= tSegs[c].s)) {
+                    seg = vSegs[a++];
+                } else {
+                    seg = tSegs[c++];
+                }
+                const nextPos = pos + seg.w;
+                if (nextPos > skipLeft + 1e-12) {
+                    const lo = Math.max(pos, skipLeft);
+                    const hi = Math.min(nextPos, endPos);
+                    const w = hi - lo;
+                    if (w > 1e-12) {
+                        const last = outSegs[outSegs.length - 1];
+                        if (last && Math.abs(last.s - seg.s) < 1e-9) last.w += w;
+                        else outSegs.push({ s: seg.s, w });
+                    }
+                }
+                pos = nextPos;
+            }
+            return outSegs;
+        }
+
+        // Optimal continuous energy change u at state e0 given V'_{t+1} (vSegs on [0, B]).
+        function optimalDeltaE(e0, vSegs, disSegs, chgSegs) {
+            // Find segment containing e0 in vSegs (0..B).
+            let idx = 0;
+            let acc = 0;
+            while (idx + 1 < vSegs.length && acc + vSegs[idx].w <= e0 + 1e-12) {
+                acc += vSegs[idx].w;
+                idx += 1;
+            }
+            // Try charging (walking rightward in vSegs from e0).
+            let pos = e0;
+            let vi = idx;
+            let vEndPos = acc + (vSegs[vi] ? vSegs[vi].w : 0);
+            let u = 0;
+            for (let k = 0; k < chgSegs.length && vi < vSegs.length; k++) {
+                let rem = chgSegs[k].w;
+                const costS = chgSegs[k].s;
+                while (rem > 1e-12 && vi < vSegs.length) {
+                    const vLeft = vEndPos - pos;
+                    if (vLeft <= 1e-12) {
+                        vi += 1;
+                        if (vi < vSegs.length) vEndPos += vSegs[vi].w;
+                        continue;
+                    }
+                    if (costS >= -vSegs[vi].s - 1e-9) break;
+                    const take = Math.min(rem, vLeft);
+                    u += take;
+                    pos += take;
+                    rem -= take;
+                }
+                if (vi < vSegs.length && costS >= -vSegs[vi].s - 1e-9) break;
+            }
+            if (u > 1e-12) return Math.min(u, B - e0);
+
+            // Try discharging (walking leftward in vSegs from e0).
+            pos = e0;
+            vi = idx;
+            let vStartPos = acc;
+            if (pos - vStartPos <= 1e-12 && vi > 0) {
+                vi -= 1;
+                vStartPos -= vSegs[vi].w;
+            }
+            for (let k = 0; k < disSegs.length && vi >= 0; k++) {
+                let rem = disSegs[k].w;
+                const earnS = disSegs[k].s;
+                while (rem > 1e-12 && vi >= 0) {
+                    const vLeft = pos - vStartPos;
+                    if (vLeft <= 1e-12) {
+                        vi -= 1;
+                        if (vi >= 0) vStartPos -= vSegs[vi].w;
+                        continue;
+                    }
+                    if (earnS <= -vSegs[vi].s + 1e-9) break;
+                    const take = Math.min(rem, vLeft);
+                    u -= take;
+                    pos -= take;
+                    rem -= take;
+                }
+                if (vi >= 0 && earnS <= -vSegs[vi].s + 1e-9) break;
+            }
+            return Math.max(u, -e0);
+        }
+
+        function runDayDp(d, E0, vEnd, targetPeak, floorPeak, demandWeight) {
+            const dayStart = d * SLOTS;
+            const horizon = Math.min(year.n - dayStart, SLOTS + DP_LOOKAHEAD);
+            const endV = dayStart + horizon >= year.n ? 0 : vEnd;
+            let vSegs = [{ s: -endV, w: B }];
+            const savedV = new Array(SLOTS);
+            const savedSegs = new Array(SLOTS);
+            for (let slot = horizon - 1; slot >= 0; slot--) {
+                const i = dayStart + slot;
+                const dem = slot < SLOTS && demandWeight > 0 && prices.demandSlot && prices.demandSlot[i];
+                const segs = slotSegments(i, dem, targetPeak, demandWeight);
+                if (slot < SLOTS) {
+                    savedV[slot] = vSegs;
+                    savedSegs[slot] = segs;
+                }
+                // Build tSegs for g(-v) in ascending slope order:
+                //   chgSegs reversed with negated slopes (most negative first), then disSegs with negated slopes.
+                const tSegs = [];
+                let uMax = 0;
+                for (let k = segs.chgSegs.length - 1; k >= 0; k--) {
+                    tSegs.push({ s: -segs.chgSegs[k].s, w: segs.chgSegs[k].w });
+                    uMax += segs.chgSegs[k].w;
+                }
+                for (let k = 0; k < segs.disSegs.length; k++) {
+                    tSegs.push({ s: -segs.disSegs[k].s, w: segs.disSegs[k].w });
+                }
+                vSegs = convolveAndClip(vSegs, tSegs, uMax);
+            }
+
+            let e = E0;
+            let dayPeak = floorPeak;
+            for (let slot = 0; slot < SLOTS; slot++) {
+                const i = dayStart + slot;
+                const segs = savedSegs[slot];
+                const u = optimalDeltaE(e, savedV[slot], segs.disSegs, segs.chgSegs);
+                e = Math.max(0, Math.min(B, e + u));
+                let im = flows.imp[i];
+                let ex = spare[i];
+                const s = sell[i];
+                const lim = cap ? cap[i] : Infinity;
+                let chg = 0;
+                let grid = 0;
+                let dis = 0;
+                let toGrid = 0;
+                let curtail = 0;
+                if (u > 1e-12) {
+                    const draw = u / eta;
+                    if (segs.curtailForGrid) {
+                        curtail += ex;
+                        ex = 0;
+                        grid = draw;
+                        im += grid;
+                    } else {
+                        const fromSol = Math.min(ex, draw);
+                        chg = fromSol;
+                        ex -= fromSol;
+                        grid = draw - fromSol;
+                        im += grid;
+                    }
+                } else if (u < -1e-12) {
+                    dis = -u * eta;
+                    const toL = Math.min(im, dis);
+                    im -= toL;
+                    toGrid = dis - toL;
+                    ex += toGrid;
+                }
+                let limited = 0;
+                if (ex > lim) { limited = ex - lim; ex = lim; }
+                if (prices.curtailNegative && s < 0 && ex > 0) { curtail += ex; ex = 0; }
+                if (demandWeight > 0 && prices.demandSlot && prices.demandSlot[i] && im > dayPeak) dayPeak = im;
+                imp[i] = im;
+                exp[i] = ex;
+                out.charged += chg + grid;
+                out.gridCharged += grid;
+                out.discharged += dis;
+                out.exported += toGrid;
+                out.curtailed += curtail;
+                out.limited += limited;
+            }
+            monthPeak = dayPeak;
+            return e;
         }
 
         for (let d = 0; d < year.days; d++) {
+            const m = prices.monthOf ? prices.monthOf[d] : 0;
+            if (m !== curMonth) { curMonth = m; monthPeak = 0; }
+            const { targetPeak, demandWeight } = waterFillPeak(d, monthPeak);
             const values = [];
             const buys = [];
+            let maxDemBuy = -Infinity;
             for (let i = d * SLOTS; i < (d + 1) * SLOTS; i++) {
-                values.push(expectedBuy(i), expectedSell(i));
-                if (prices.free && prices.free[i]) values.push(prices.alt[i] + shadow[i]);
-                if (!prices.noGrid[i]) buys.push(buy[i]);
+                const bP = percBuy(buy[i] + shadow[i]);
+                const sP = percSell(sell[i]);
+                values.push(bP);
+                if (Number.isFinite(sP)) values.push(sP);
+                if (prices.free && prices.free[i]) values.push(percBuy(prices.alt[i] + shadow[i]));
+                if (!prices.noGrid[i]) buys.push(percBuy(buy[i]));
+                if (demandWeight > 0 && prices.demandSlot && prices.demandSlot[i] && flows.imp[i] > targetPeak) {
+                    if (bP > maxDemBuy) maxDemBuy = bP;
+                }
             }
+            if (demandWeight > 0 && Number.isFinite(maxDemBuy)) values.push(maxDemBuy + demandWeight);
             const thetas = foresight === 'tou' ? [22, 30, 40] : pickValues(values, 10).concat([Infinity]);
-            const phis = foresight === 'tou' ? [-Infinity, 0, 8, 15] : [-Infinity].concat(pickValues(buys, 5));
             const vEnd = terminalValue(d);
+            // Volatile wholesale plans in optimal mode (with no daily cap windows) use the exact daily DP.
+            if (foresight === 'optimal' && !prices.free && !prices.expWin && thetas.length > 5) {
+                E = runDayDp(d, E, vEnd, targetPeak, monthPeak, demandWeight);
+                continue;
+            }
+            const phis = foresight === 'tou' ? [-Infinity, 0, 8, 15] : [-Infinity].concat(pickValues(buys, 5));
             let best = null;
             for (let a = 0; a < thetas.length; a++) {
                 for (let c = 0; c < phis.length; c++) {
-                    if (phis[c] > -Infinity && !(phis[c] < thetas[a] * rte - wear)) continue;
-                    const obj = runDay(d, E, thetas[a], phis[c], vEnd, false);
-                    if (!best || obj < best.obj - 1e-9) best = { obj, theta: thetas[a], phi: phis[c] };
+                    if (phis[c] > -Infinity && !(phis[c] < thetas[a] * rte - wear) && !(demandWeight > 0)) continue;
+                    const obj = runDay(d, E, thetas[a], phis[c], vEnd, false, targetPeak, monthPeak, demandWeight);
+                    if (!best || obj < best.obj - 1e-9) {
+                        best = { obj, theta: thetas[a], phi: phis[c] };
+                    }
                 }
             }
-            E = runDay(d, E, best.theta, best.phi, vEnd, true);
+            E = runDay(d, E, best.theta, best.phi, vEnd, true, targetPeak, monthPeak, demandWeight);
         }
         out.cycles = out.discharged / eta / B;
         return out;
@@ -1117,10 +1705,6 @@
      *   solarPerKw (kWh per slot for 1 kW of panels, or null), battery: { kwPerKwh, rte, wear },
      *   exportLimitKw, extra, clScale }.
      */
-    // Middle of the day for the feed-in check: 10am to 3pm NEM time (slots 20 to 29).
-    const DAY_FROM = 20;
-    const DAY_TO = 30;
-
     // The year with Amber's feed-in credits from 10am to 3pm scaled by k (negative prices, which
     // cost to export, stay as they are).
     function scaleDayFeedIn(year, k) {
@@ -1146,6 +1730,7 @@
             const card = p.amber ? null : Amber.planRateCard(year, p.config, ctx.state);
             if (card && scaleDay != null) {
                 card.exp = Float64Array.from(card.exp);
+                card.dayFeedInScale = scaleDay;
                 for (let i = 0; i < year.n; i++) {
                     const s = i % SLOTS;
                     if (s >= DAY_FROM && s < DAY_TO && card.exp[i] > 0) card.exp[i] *= scaleDay;
@@ -1310,18 +1895,40 @@
         if (ctx.batteryPlans) {
             searched = plans.filter((p) => ctx.batteryPlans.includes(p.name));
         } else if (pool.length > keep) {
-            // A probe battery on a middle solar size ranks the plans for the full battery search.
+            // Probe plans with a mid-size battery on a middle solar size — and also with no new
+            // solar when 0 kW is in the search, so free-window/battery-only plans aren't pruned out.
             const kw = solarSizes[Math.floor((solarSizes.length - 1) / 2)];
             const probe = prep.batteryOf(batteries[Math.floor((batteries.length - 1) / 2)]);
-            const probed = [];
+            const twoCorner = kw > 0 && solarSizes.includes(0) && keep >= 2;
+            const probeTotal = twoCorner ? pool.length * 2 : pool.length;
+            let probeDone = 0;
+            const probedMid = [];
+            const probedZero = [];
             for (let p = 0; p < pool.length; p++) {
-                const sim = Amber.simulateBattery(year, prep.flowsFor(kw), prep.pricesOf(pool[p]), probe);
-                probed.push({ plan: pool[p], bill: prep.costOf(pool[p], sim.imp, sim.exp, prep.flowsFor(kw).cl).total });
-                if (onProgress) onProgress({ phase: 'probe', done: p + 1, total: pool.length });
+                const simMid = Amber.simulateBattery(year, prep.flowsFor(kw), prep.pricesOf(pool[p]), probe);
+                probedMid.push({ plan: pool[p], bill: prep.costOf(pool[p], simMid.imp, simMid.exp, prep.flowsFor(kw).cl).total });
+                probeDone += 1;
+                if (onProgress) onProgress({ phase: 'probe', done: probeDone, total: probeTotal });
                 await pause();
+                if (twoCorner) {
+                    const simZero = Amber.simulateBattery(year, prep.flowsFor(0), prep.pricesOf(pool[p]), probe);
+                    probedZero.push({ plan: pool[p], bill: prep.costOf(pool[p], simZero.imp, simZero.exp, prep.flowsFor(0).cl).total });
+                    probeDone += 1;
+                    if (onProgress) onProgress({ phase: 'probe', done: probeDone, total: probeTotal });
+                    await pause();
+                }
             }
-            probed.sort((a, b) => a.bill - b.bill);
-            const names = new Set(probed.slice(0, keep).map((x) => x.plan.name));
+            probedMid.sort((a, b) => a.bill - b.bill);
+            const names = new Set();
+            if (twoCorner) {
+                probedZero.sort((a, b) => a.bill - b.bill);
+                const midQuota = Math.ceil((keep * 2) / 3);
+                probedMid.slice(0, midQuota).forEach((x) => names.add(x.plan.name));
+                for (let j = 0; j < probedZero.length && names.size < keep; j++) names.add(probedZero[j].plan.name);
+                for (let j = 0; j < probedMid.length && names.size < keep; j++) names.add(probedMid[j].plan.name);
+            } else {
+                probedMid.slice(0, keep).forEach((x) => names.add(x.plan.name));
+            }
             (ctx.mustPlans || []).forEach((name) => { if (pool.some((p) => p.name === name)) names.add(name); });
             searched = pool.filter((p) => names.has(p.name));
         }
@@ -1420,7 +2027,7 @@
         batteryPerKwh: 900, batteryFixed: 1500, batteryRebatePerKwh: 255,
         rebateStepDown: 10, hardwareDecline: 4,
         escalation: 3, discount: 5, years: 20,
-        solarDegradation: 0.5, batteryFade: 2, batteryLife: 12, batteryCostDecline: 4,
+        solarDegradation: 0.5, batteryFade: 2, batteryLife: 12,
         inverterLife: 12, inverterCost: 2000
     };
 
@@ -1502,12 +2109,13 @@
             const batterySaving = opt.batteryKwh > 0 ? opt.solarOnly - billAt(opt.batteryKwh * capacity) : 0;
             const saving = (switchSaving + solarSaving + batterySaving) * esc;
             let spend = 0;
+            const decline = f.batteryCostDecline != null ? f.batteryCostDecline : (f.hardwareDecline || 0);
             if (opt.batteryKwh > 0 && k > 1 && (k - 1) % f.batteryLife === 0) {
-                const cost = f.batteryPerKwh * opt.batteryKwh * Math.pow(1 - f.batteryCostDecline / 100, k - 1);
+                const cost = f.batteryPerKwh * opt.batteryKwh * Math.pow(1 - decline / 100, k - 1);
                 spend += cost;
                 batteryBought = { year: k, cost };
             }
-            if ((opt.solarKw > 0 || opt.batteryKwh > 0) && k > 1 && (k - 1) % f.inverterLife === 0) {
+            if (opt.solarKw > 0 && k > 1 && (k - 1) % f.inverterLife === 0) {
                 spend += f.inverterCost;
                 inverterBought = { year: k, cost: f.inverterCost };
             }
@@ -1533,7 +2141,7 @@
         if (nets.length) nets[nets.length - 1] += residual.total;
         const irr = irrOf(-capex.total, nets);
         const net10 = flows.slice(0, 10).reduce((s, x) => s + x.net, 0) - capex.total;
-        return { capex, flows, payback, firstPayback, npv, irr, residual, batteryBought, net10, netAll: cum, firstYearSaving: flows.length ? flows[0].saving : 0 };
+        return { capex, flows, payback, firstPayback, npv, irr, residual, batteryBought, inverterBought, net10, netAll: cum, firstYearSaving: flows.length ? flows[0].saving : 0 };
     };
 
     /**
@@ -1557,6 +2165,7 @@
         if (c0 >= 0 || npvAt(-0.99) < 0) return null;
         let lo = -0.99;
         let hi = 1;
+        while (npvAt(hi) > 0 && hi < 1000) hi *= 2;
         if (npvAt(hi) > 0) return null;
         for (let i = 0; i < 80; i++) {
             const mid = (lo + hi) / 2;
@@ -1566,19 +2175,28 @@
     }
 
     /**
-     * Install now, or wait a year? Next year the hardware is f.hardwareDecline % cheaper but the
-     * rebates are f.rebateStepDown % smaller, and a year of savings is lost. Returns the change in
-     * NPV from waiting (positive = waiting is better) and next year's up-front cost.
+     * Install now, or wait a year? Next year the hardware is f.hardwareDecline % cheaper, the
+     * rebates are f.rebateStepDown % smaller, electricity prices have risen by f.escalation %,
+     * and a year of savings is lost. Returns the change in NPV from waiting (positive = waiting
+     * is better) and next year's up-front cost.
      */
     Amber.plannerWaitAYear = function (opt, f) {
         const now = Amber.plannerFinance(opt, f);
+        const esc1 = 1 + (f.escalation || 0) / 100;
+        const optLater = Object.assign({}, opt, {
+            today: opt.today * esc1,
+            free: opt.free * esc1,
+            planOnly: opt.planOnly * esc1,
+            solarOnly: opt.solarOnly * esc1,
+            batteryBills: (opt.batteryBills || []).map((b) => ({ kwh: b.kwh, bill: b.bill * esc1 }))
+        });
         const later = Object.assign({}, f, {
             solarPerKw: f.solarPerKw * (1 - f.hardwareDecline / 100),
             batteryPerKwh: f.batteryPerKwh * (1 - f.hardwareDecline / 100),
             stcPerKw: f.stcPerKw * (1 - f.rebateStepDown / 100),
             batteryRebatePerKwh: f.batteryRebatePerKwh * (1 - f.rebateStepDown / 100)
         });
-        const waited = Amber.plannerFinance(opt, later);
+        const waited = Amber.plannerFinance(optLater, later);
         return { change: waited.npv / (1 + f.discount / 100) - now.npv, capexNow: now.capex.total, capexLater: waited.capex.total };
     };
 
