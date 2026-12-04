@@ -79,7 +79,7 @@ const clockA = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 const clockB = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 assert(clockA === clockB, 'clock parts are cached on the usage item');
 assert(clockA.hours === 17, 'cached Melbourne DST hour is 17');
-assert(Amber.APP_VERSION === '1.77', 'app version is 1.77');
+assert(Amber.APP_VERSION === '1.78', 'app version is 1.78');
 {
     // The yearly price update (each 1 July: templates.js, networks.js, Amber's charges in constants.js,
     // see REVIEW.md "Yearly maintenance") is due. This fails once the prices are 13 months old.
@@ -182,15 +182,19 @@ const peakRow = broken.find((r) => r.period === 'peak');
 assert(peakRow && peakRow.kwh === 2 && Math.abs(peakRow.otherCost - (2 * 60.20) / 100) < 1e-9, 'peak kWh and Red-style TOU cost');
 assert(peakRow.rate === 60.2, 'peak row carries the TOU rate');
 const redSaver = Amber.supplierTemplates.NSW['Red Energy Living Energy Saver (Ausgrid, Flat)'];
-assert(redSaver && redSaver.daily === 122.5 && redSaver.flat === 28.0, 'Red Living Energy Saver Ausgrid Flat current inc-GST rates');
+assert(redSaver && redSaver.daily === 134.75 && redSaver.flat === 28.12, 'Red Living Energy Saver Ausgrid Flat current inc-GST rates');
 const redTou = Amber.supplierTemplates.NSW['Red Energy Living Energy Saver (Ausgrid, TOU)'];
-assert(redTou && redTou.rateType === 'tou' && redTou.daily === 116.5 && redTou.tou.peak.rate === 44, 'Red Living Energy Saver Ausgrid TOU');
+assert(redTou && redTou.rateType === 'tou' && redTou.daily === 128.15 && redTou.tou.peak.rate === 46.99, 'Red Living Energy Saver Ausgrid TOU');
 const redEnd = Amber.supplierTemplates.NSW['Red Energy Living Energy Saver (Endeavour, Flat)'];
-assert(redEnd && redEnd.daily === 140.73 && redEnd.flat === 29.46, 'Red Living Energy Saver Endeavour Flat current inc-GST rates');
+assert(redEnd && redEnd.daily === 154.80 && redEnd.flat === 29.55, 'Red Living Energy Saver Endeavour Flat current inc-GST rates');
 const essential = Amber.supplierTemplates.NSW['2026-27 DMO (Essential Energy, Flat)'];
 assert(essential && essential.daily === 272 && essential.flat === 35.01, 'DMO Essential 2026-27 tariff cap');
+const aglSmart = Amber.supplierTemplates.NSW['AGL Smart Saver (Ausgrid, Flat)'];
+assert(aglSmart && aglSmart.daily === 149.57 && aglSmart.flat === 29.82 && Amber.planCompany('AGL Smart Saver (Ausgrid, Flat)') === 'AGL', 'AGL Smart Saver Ausgrid Flat current inc-GST rates');
+const aglFree = Amber.supplierTemplates.NSW['AGL Three for Free (Ausgrid, TOU)'];
+assert(aglFree && aglFree.tou.free.capKwh === 24 && aglFree.feedInWindows[0].rate === 15, 'AGL Three for Free Ausgrid TOU free window and evening FiT');
 const ovo = Amber.supplierTemplates.VIC['OVO The One Plan (CitiPower, Flat)'];
-assert(ovo && ovo.daily === 90.30 && ovo.flat === 19.35, 'OVO The One Plan CitiPower Flat current rates');
+assert(ovo && ovo.daily === 92.06 && ovo.flat === 19.72, 'OVO The One Plan CitiPower Flat current rates');
 
 const flatCl = { rateType: 'flat', flat: 36, cl: 18, feedIn: 5 };
 assert(Amber.otherRateForItem({ nemTime: '2026-01-07T12:00:00+10:00', processedTime: true }, 'controlledLoad', flatCl, 'NSW') === 18, 'flat plan uses dedicated CL rate');

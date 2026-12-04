@@ -10,34 +10,42 @@
 
     const ALL_DAYS = [1, 2, 3, 4, 5, 6, 0];
     const WEEKDAYS = [1, 2, 3, 4, 5];
+    const WEEKENDS = [6, 0];
+    const AUSGRID_SEASONS = [11, 12, 1, 2, 3, 6, 7, 8];
     const AS_AT = '2026-07-01';
-    const MARKET = '2026-09-23';
     // Solar Sharer Offer price caps for the other networks (AER 2026-27, checked against retailer fact sheets).
     const SSO_AS_AT = '2026-10-20';
 
     // Consumption, daily, demand and controlled-load figures are GST-inclusive (inc GST).
     // Feed-in is the published c/kWh (household FIT is typically GST-free).
     // DMO/VDO: AER / ESC 2026-27, locked 1 July 2026 – 30 June 2027.
-    // Market offers: Energy Made Easy / CDR current as at MARKET.
+    // Market offers: AER Energy Made Easy / VEC CDR Product Reference Data, verified 2026-12-04.
     Amber.supplierTemplates = {
         ACT: {
             'ActewAGL Home (Flat)': {
-                rateType: 'flat', daily: 122.00, flat: 33.59, feedIn: 4.4, cl: 18.65,
-                demand: { e: false }, asAt: MARKET
+                rateType: 'flat', daily: 134.20, flat: 36.95, feedIn: 2.7, cl: 27.77,
+                demand: { e: false }, asAt: '2026-11-11'
             },
             'ActewAGL Home (TOU)': {
-                rateType: 'tou', daily: 122.00, feedIn: 4.4, cl: 18.65, clock: 'local',
+                rateType: 'tou', daily: 134.20, feedIn: 2.7, cl: 27.77, clock: 'nem',
                 tou: {
                     peak: {
-                        rate: 45.20,
+                        rate: 49.72,
                         windows: [
                             { start: '07:00', end: '09:00', days: ALL_DAYS },
                             { start: '17:00', end: '20:00', days: ALL_DAYS }
                         ]
                     },
-                    offpeak: { rate: 27.20 }
+                    shoulder: {
+                        rate: 33.57,
+                        windows: [
+                            { start: '09:00', end: '17:00', days: ALL_DAYS },
+                            { start: '20:00', end: '22:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 29.92 }
                 },
-                demand: { e: false }, asAt: MARKET
+                demand: { e: false }, asAt: '2026-11-11'
             }
         },
         NSW: {
@@ -90,93 +98,379 @@
                 },
                 demand: { e: false }, asAt: AS_AT
             },
-            'Origin Go Variable (Ausgrid, Flat)': {
-                rateType: 'flat', daily: 135.99, flat: 27.11, feedIn: 3.0, cl: 15.78,
-                demand: { e: false }, asAt: '2026-09-13'
+            // AGL Residential Smart Saver (AER CDR, effective 1 Oct 2026).
+            'AGL Smart Saver (Ausgrid, Flat)': {
+                rateType: 'flat', daily: 149.57, flat: 29.82, feedIn: 3.0, cl: 17.37,
+                demand: { e: false }, asAt: '2026-10-01'
             },
-            'Origin Go Variable (Ausgrid, TOU)': {
-                rateType: 'tou', daily: 144.27, feedIn: 3.0, cl: 15.78, clock: 'local',
+            'AGL Smart Saver (Ausgrid, TOU)': {
+                rateType: 'tou', daily: 158.63, feedIn: 3.0, cl: 17.37, clock: 'local',
                 tou: {
-                    peak: { rate: 49.20, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
-                    offpeak: { rate: 19.67 }
+                    peak: { rate: 54.18, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS, months: AUSGRID_SEASONS }] },
+                    offpeak: { rate: 21.63 }
                 },
-                demand: { e: false }, asAt: '2026-09-13'
+                demand: { e: false }, asAt: '2026-10-01'
             },
-            'EnergyAustralia Flexi Plan (Ausgrid, Flat)': {
-                rateType: 'flat', daily: 151.12, flat: 30.12, feedIn: 3.0, cl: 17.55,
-                demand: { e: false }, asAt: '2026-09-14'
+            'AGL Smart Saver (Endeavour, Flat)': {
+                rateType: 'flat', daily: 166.50, flat: 30.35, feedIn: 3.0, cl: 18.58,
+                demand: { e: false }, asAt: '2026-10-01'
             },
-            'EnergyAustralia Flexi Plan (Ausgrid, TOU)': {
-                rateType: 'tou', daily: 160.37, feedIn: 3.0, cl: 17.55, clock: 'local',
+            // Endeavour seasonal peak is 41.91c (Nov–Mar) / 42.42c (Apr–Oct).
+            'AGL Smart Saver (Endeavour, TOU)': {
+                rateType: 'tou', daily: 166.62, feedIn: 3.0, cl: 18.58, clock: 'local',
                 tou: {
-                    peak: { rate: 53.73, windows: [{ start: '14:00', end: '20:00', days: WEEKDAYS }] },
+                    peak: { rate: 41.91, windows: [{ start: '16:00', end: '20:00', days: WEEKDAYS }] },
                     shoulder: {
-                        rate: 26.64,
+                        rate: 32.12,
                         windows: [
-                            { start: '07:00', end: '14:00', days: WEEKDAYS },
-                            { start: '20:00', end: '22:00', days: WEEKDAYS },
-                            { start: '07:00', end: '22:00', days: [6, 0] }
+                            { start: '20:00', end: '10:00', days: ALL_DAYS },
+                            { start: '14:00', end: '16:00', days: ALL_DAYS },
+                            { start: '16:00', end: '20:00', days: WEEKENDS }
                         ]
                     },
-                    offpeak: { rate: 22.76 }
+                    offpeak: { rate: 11.11 }
                 },
-                demand: { e: false }, asAt: '2026-09-14'
+                demand: { e: false }, asAt: '2026-10-01'
             },
+            'AGL Smart Saver (Essential Energy, Flat)': {
+                rateType: 'flat', daily: 255.88, flat: 32.90, feedIn: 3.0, cl: 18.69,
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Smart Saver (Essential Energy, TOU)': {
+                rateType: 'tou', daily: 255.88, feedIn: 3.0, cl: 18.69, clock: 'local',
+                tou: {
+                    peak: {
+                        rate: 39.59,
+                        windows: [
+                            { start: '07:00', end: '10:00', days: ALL_DAYS },
+                            { start: '15:00', end: '22:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 22.69 }
+                },
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            // AGL Residential Solar Savers: 8c/kWh FiT for the first 8 kWh/day, then 3c/kWh.
+            'AGL Solar Savers (Ausgrid, Flat)': {
+                rateType: 'flat', daily: 166.18, flat: 33.13, feedIn: 3.0, cl: 19.30, clock: 'local',
+                feedInWindows: [{ rate: 8.0, start: '00:00', end: '23:59', days: ALL_DAYS, capKwh: 8, overRate: 3.0 }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Solar Savers (Ausgrid, TOU)': {
+                rateType: 'tou', daily: 176.26, feedIn: 3.0, cl: 19.30, clock: 'local',
+                tou: {
+                    peak: { rate: 60.20, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS, months: AUSGRID_SEASONS }] },
+                    offpeak: { rate: 24.04 }
+                },
+                feedInWindows: [{ rate: 8.0, start: '00:00', end: '23:59', days: ALL_DAYS, capKwh: 8, overRate: 3.0 }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Solar Savers (Endeavour, Flat)': {
+                rateType: 'flat', daily: 185.00, flat: 33.73, feedIn: 3.0, cl: 20.64, clock: 'local',
+                feedInWindows: [{ rate: 8.0, start: '00:00', end: '23:59', days: ALL_DAYS, capKwh: 8, overRate: 3.0 }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Solar Savers (Endeavour, TOU)': {
+                rateType: 'tou', daily: 185.13, feedIn: 3.0, cl: 20.64, clock: 'local',
+                tou: {
+                    peak: { rate: 46.57, windows: [{ start: '16:00', end: '20:00', days: WEEKDAYS }] },
+                    shoulder: {
+                        rate: 35.69,
+                        windows: [
+                            { start: '20:00', end: '10:00', days: ALL_DAYS },
+                            { start: '14:00', end: '16:00', days: ALL_DAYS },
+                            { start: '16:00', end: '20:00', days: WEEKENDS }
+                        ]
+                    },
+                    offpeak: { rate: 12.35 }
+                },
+                feedInWindows: [{ rate: 8.0, start: '00:00', end: '23:59', days: ALL_DAYS, capKwh: 8, overRate: 3.0 }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Solar Savers (Essential Energy, Flat)': {
+                rateType: 'flat', daily: 272.21, flat: 35.00, feedIn: 3.0, cl: 19.89, clock: 'local',
+                feedInWindows: [{ rate: 8.0, start: '00:00', end: '23:59', days: ALL_DAYS, capKwh: 8, overRate: 3.0 }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Solar Savers (Essential Energy, TOU)': {
+                rateType: 'tou', daily: 272.21, feedIn: 3.0, cl: 19.89, clock: 'local',
+                tou: {
+                    peak: {
+                        rate: 42.11,
+                        windows: [
+                            { start: '07:00', end: '10:00', days: ALL_DAYS },
+                            { start: '15:00', end: '22:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 24.13 }
+                },
+                feedInWindows: [{ rate: 8.0, start: '00:00', end: '23:59', days: ALL_DAYS, capKwh: 8, overRate: 3.0 }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            // Origin Go Variable Ongoing (AER CDR, effective 1 Oct 2026).
+            'Origin Go Variable (Ausgrid, Flat)': {
+                rateType: 'flat', daily: 149.59, flat: 29.82, feedIn: 3.0, cl: 17.36,
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'Origin Go Variable (Ausgrid, TOU)': {
+                rateType: 'tou', daily: 158.70, feedIn: 3.0, cl: 17.36, clock: 'local',
+                tou: {
+                    peak: { rate: 54.12, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS, months: AUSGRID_SEASONS }] },
+                    offpeak: { rate: 21.64 }
+                },
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'Origin Go Variable (Endeavour, Flat)': {
+                rateType: 'flat', daily: 170.32, flat: 31.02, feedIn: 3.0, cl: 19.00,
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'Origin Go Variable (Endeavour, TOU)': {
+                rateType: 'tou', daily: 170.32, feedIn: 3.0, cl: 19.00, clock: 'local',
+                tou: {
+                    peak: { rate: 42.84, windows: [{ start: '16:00', end: '20:00', days: WEEKDAYS }] },
+                    shoulder: {
+                        rate: 32.84,
+                        windows: [
+                            { start: '20:00', end: '10:00', days: ALL_DAYS },
+                            { start: '14:00', end: '16:00', days: ALL_DAYS },
+                            { start: '16:00', end: '20:00', days: WEEKENDS }
+                        ]
+                    },
+                    offpeak: { rate: 11.36 }
+                },
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'Origin Go Variable (Essential Energy, Flat)': {
+                rateType: 'flat', daily: 250.44, flat: 32.21, feedIn: 3.0, cl: 18.29,
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'Origin Go Variable (Essential Energy, TOU)': {
+                rateType: 'tou', daily: 250.44, feedIn: 3.0, cl: 18.29, clock: 'local',
+                tou: {
+                    peak: {
+                        rate: 38.75,
+                        windows: [
+                            { start: '07:00', end: '10:00', days: ALL_DAYS },
+                            { start: '15:00', end: '22:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 22.21 }
+                },
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            // EnergyAustralia Flexi Plan (AER CDR, effective 25 Nov 2026; rates net of 12% guaranteed discount).
+            'EnergyAustralia Flexi Plan (Ausgrid, Flat)': {
+                rateType: 'flat', daily: 146.28, flat: 29.16, feedIn: 3.0, cl: 16.99,
+                demand: { e: false }, asAt: '2026-11-25'
+            },
+            'EnergyAustralia Flexi Plan (Ausgrid, TOU)': {
+                rateType: 'tou', daily: 155.24, feedIn: 3.0, cl: 16.99, clock: 'local',
+                tou: {
+                    peak: {
+                        rate: 52.01,
+                        windows: [
+                            { start: '14:00', end: '20:00', days: WEEKDAYS, months: [11, 12, 1, 2, 3] },
+                            { start: '17:00', end: '21:00', days: WEEKDAYS, months: [6, 7, 8] }
+                        ]
+                    },
+                    shoulder: {
+                        rate: 25.78,
+                        windows: [{ start: '07:00', end: '22:00', days: ALL_DAYS }]
+                    },
+                    offpeak: { rate: 22.03 }
+                },
+                demand: { e: false }, asAt: '2026-11-25'
+            },
+            'EnergyAustralia Flexi Plan (Endeavour, Flat)': {
+                rateType: 'flat', daily: 162.92, flat: 29.67, feedIn: 3.0, cl: 18.17,
+                demand: { e: false }, asAt: '2026-11-25'
+            },
+            'EnergyAustralia Flexi Plan (Endeavour, TOU)': {
+                rateType: 'tou', daily: 162.92, feedIn: 3.0, cl: 18.17, clock: 'local',
+                tou: {
+                    peak: { rate: 40.98, windows: [{ start: '16:00', end: '20:00', days: WEEKDAYS }] },
+                    shoulder: {
+                        rate: 31.41,
+                        windows: [
+                            { start: '20:00', end: '10:00', days: ALL_DAYS },
+                            { start: '14:00', end: '16:00', days: ALL_DAYS },
+                            { start: '16:00', end: '20:00', days: WEEKENDS }
+                        ]
+                    },
+                    offpeak: { rate: 10.87 }
+                },
+                demand: { e: false }, asAt: '2026-11-25'
+            },
+            'EnergyAustralia Flexi Plan (Essential Energy, Flat)': {
+                rateType: 'flat', daily: 239.55, flat: 30.80, feedIn: 3.0, cl: 17.50,
+                demand: { e: false }, asAt: '2026-11-25'
+            },
+            // Red Energy Living Energy Saver (AER CDR, effective 14 Oct 2026).
             'Red Energy Living Energy Saver (Ausgrid, Flat)': {
-                rateType: 'flat', daily: 122.50, flat: 28.00, feedIn: 2.5, cl: 15.75,
-                demand: { e: false }, asAt: '2026-09-08'
+                rateType: 'flat', daily: 134.75, flat: 28.12, feedIn: 2.5, cl: 17.32,
+                demand: { e: false }, asAt: '2026-10-14'
             },
             'Red Energy Living Energy Saver (Ausgrid, TOU)': {
-                rateType: 'tou', daily: 116.50, feedIn: 2.5, cl: 15.75, clock: 'nem',
+                rateType: 'tou', daily: 128.15, feedIn: 2.5, cl: 17.32, clock: 'local',
                 tou: {
-                    peak: { rate: 44.00, windows: [{ start: '14:00', end: '20:00', days: WEEKDAYS }] },
+                    peak: { rate: 46.99, windows: [{ start: '14:00', end: '20:00', days: WEEKDAYS }] },
                     shoulder: {
-                        rate: 30.51,
+                        rate: 30.70,
                         windows: [
                             { start: '07:00', end: '14:00', days: WEEKDAYS },
                             { start: '20:00', end: '22:00', days: WEEKDAYS },
-                            { start: '07:00', end: '22:00', days: [6, 0] }
+                            { start: '07:00', end: '22:00', days: WEEKENDS }
+                        ]
+                    },
+                    offpeak: { rate: 21.05 }
+                },
+                demand: { e: false }, asAt: '2026-10-14'
+            },
+            'Red Energy Living Energy Saver (Endeavour, Flat)': {
+                rateType: 'flat', daily: 154.80, flat: 29.55, feedIn: 2.5, cl: 20.02,
+                demand: { e: false }, asAt: '2026-10-14'
+            },
+            'Red Energy Living Energy Saver (Endeavour, TOU)': {
+                rateType: 'tou', daily: 129.03, feedIn: 2.5, cl: 20.02, clock: 'local',
+                tou: {
+                    peak: { rate: 40.28, windows: [{ start: '13:00', end: '20:00', days: WEEKDAYS }] },
+                    shoulder: {
+                        rate: 30.40,
+                        windows: [
+                            { start: '07:00', end: '13:00', days: WEEKDAYS },
+                            { start: '20:00', end: '22:00', days: WEEKDAYS },
+                            { start: '07:00', end: '22:00', days: WEEKENDS }
+                        ]
+                    },
+                    offpeak: { rate: 25.65 }
+                },
+                demand: { e: false }, asAt: '2026-10-14'
+            },
+            'Red Energy Living Energy Saver (Essential Energy, Flat)': {
+                rateType: 'flat', daily: 213.40, flat: 28.91, feedIn: 2.5, cl: 18.43,
+                demand: { e: false }, asAt: '2026-10-14'
+            },
+            'Red Energy Living Energy Saver (Essential Energy, TOU)': {
+                rateType: 'tou', daily: 214.50, feedIn: 2.5, cl: 18.43, clock: 'local',
+                tou: {
+                    peak: {
+                        rate: 43.71,
+                        windows: [
+                            { start: '07:00', end: '09:00', days: WEEKDAYS },
+                            { start: '17:00', end: '20:00', days: WEEKDAYS }
+                        ]
+                    },
+                    shoulder: {
+                        rate: 26.48,
+                        windows: [
+                            { start: '09:00', end: '17:00', days: WEEKDAYS },
+                            { start: '20:00', end: '22:00', days: WEEKDAYS }
                         ]
                     },
                     offpeak: { rate: 22.51 }
                 },
-                demand: { e: false }, asAt: '2026-09-08'
+                demand: { e: false }, asAt: '2026-10-14'
             },
-            'Red Energy Living Energy Saver (Endeavour, Flat)': {
-                rateType: 'flat', daily: 140.73, flat: 29.46, feedIn: 2.5, cl: 18.20,
-                demand: { e: false }, asAt: '2026-09-08'
-            },
-            'Red Energy Living Energy Saver (Endeavour, TOU)': {
-                rateType: 'tou', daily: 117.30, feedIn: 2.5, cl: 18.20, clock: 'nem',
-                tou: {
-                    peak: { rate: 38.80, windows: [{ start: '13:00', end: '20:00', days: WEEKDAYS }] },
-                    shoulder: {
-                        rate: 29.82,
-                        windows: [
-                            { start: '07:00', end: '13:00', days: WEEKDAYS },
-                            { start: '20:00', end: '22:00', days: WEEKDAYS },
-                            { start: '07:00', end: '22:00', days: [6, 0] }
-                        ]
-                    },
-                    offpeak: { rate: 25.50 }
-                },
-                demand: { e: false }, asAt: '2026-09-08'
-            },
+            // OVO The One Plan (AER CDR, effective 1 Oct 2026).
             'OVO The One Plan (Ausgrid, Flat)': {
-                rateType: 'flat', daily: 120.87, flat: 26.81, feedIn: 3.0, cl: 17.55,
-                demand: { e: false }, asAt: MARKET
+                rateType: 'flat', daily: 132.96, flat: 29.49, feedIn: 3.0, cl: 19.30,
+                demand: { e: false }, asAt: '2026-10-01'
             },
             'OVO The One Plan (Ausgrid, TOU)': {
-                rateType: 'tou', daily: 128.23, feedIn: 3.0, cl: 17.55, clock: 'local',
+                rateType: 'tou', daily: 141.05, feedIn: 3.0, cl: 19.30, clock: 'local',
                 tou: {
-                    peak: { rate: 48.70, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
-                    offpeak: { rate: 19.44 }
+                    peak: { rate: 53.57, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS, months: AUSGRID_SEASONS }] },
+                    offpeak: { rate: 21.38 }
                 },
-                demand: { e: false }, asAt: MARKET
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'OVO The One Plan (Endeavour, Flat)': {
+                rateType: 'flat', daily: 148.02, flat: 30.69, feedIn: 3.0, cl: 20.64,
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'OVO The One Plan (Endeavour, TOU)': {
+                rateType: 'tou', daily: 148.10, feedIn: 3.0, cl: 20.64, clock: 'local',
+                tou: {
+                    peak: { rate: 42.37, windows: [{ start: '16:00', end: '20:00', days: WEEKDAYS }] },
+                    shoulder: {
+                        rate: 32.47,
+                        windows: [
+                            { start: '20:00', end: '10:00', days: ALL_DAYS },
+                            { start: '14:00', end: '16:00', days: ALL_DAYS },
+                            { start: '16:00', end: '20:00', days: WEEKENDS }
+                        ]
+                    },
+                    offpeak: { rate: 11.23 }
+                },
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'OVO The One Plan (Essential Energy, Flat)': {
+                rateType: 'flat', daily: 217.77, flat: 30.80, feedIn: 3.0, cl: 19.89,
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'OVO The One Plan (Essential Energy, TOU)': {
+                rateType: 'tou', daily: 217.77, feedIn: 3.0, cl: 19.89, clock: 'local',
+                tou: {
+                    peak: {
+                        rate: 37.06,
+                        windows: [
+                            { start: '07:00', end: '10:00', days: ALL_DAYS },
+                            { start: '15:00', end: '22:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 21.24 }
+                },
+                demand: { e: false }, asAt: '2026-10-01'
             },
             // Free-window plans. Usage over a free window's daily cap is charged at the rate
             // that would otherwise apply. Check each retailer's Basic Plan Information Document.
-            // CovaU SolarMax (Ausgrid card, July 2026): free 11am–2pm to 50 kWh/day, 16.5c 12am–6am,
+            // AGL Three for Free (AER CDR, effective 1 Oct 2026): free 11am–2pm to 24 kWh/day,
+            // 15c/kWh evening peak FiT 5–9pm, 0c other times.
+            'AGL Three for Free (Ausgrid, TOU)': {
+                rateType: 'tou', daily: 174.47, feedIn: 0, cl: 19.30, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 24, windows: [{ start: '11:00', end: '14:00', days: ALL_DAYS }] },
+                    peak: { rate: 63.71, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS, months: AUSGRID_SEASONS }] },
+                    offpeak: { rate: 27.55 }
+                },
+                feedInWindows: [{ rate: 15.0, start: '17:00', end: '21:00', days: ALL_DAYS }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Three for Free (Endeavour, TOU)': {
+                rateType: 'tou', daily: 183.26, feedIn: 0, cl: 20.64, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 24, windows: [{ start: '11:00', end: '14:00', days: ALL_DAYS }] },
+                    peak: { rate: 48.74, windows: [{ start: '16:00', end: '20:00', days: WEEKDAYS }] },
+                    shoulder: {
+                        rate: 37.52,
+                        windows: [
+                            { start: '20:00', end: '10:00', days: ALL_DAYS },
+                            { start: '14:00', end: '16:00', days: ALL_DAYS },
+                            { start: '16:00', end: '20:00', days: WEEKENDS }
+                        ]
+                    },
+                    offpeak: { rate: 14.18 }
+                },
+                feedInWindows: [{ rate: 15.0, start: '17:00', end: '21:00', days: ALL_DAYS }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Three for Free (Essential Energy, TOU)': {
+                rateType: 'tou', daily: 269.49, feedIn: 0, cl: 19.89, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 24, windows: [{ start: '11:00', end: '14:00', days: ALL_DAYS }] },
+                    peak: {
+                        rate: 45.56,
+                        windows: [
+                            { start: '07:00', end: '10:00', days: ALL_DAYS },
+                            { start: '15:00', end: '22:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 27.59 }
+                },
+                feedInWindows: [{ rate: 15.0, start: '17:00', end: '21:00', days: ALL_DAYS }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            // CovaU SolarMax (AER CDR, effective 1 Oct 2026): free 11am–2pm to 50 kWh/day, 16.5c 12am–6am,
             // 15c FIT 6–9pm for the first 30 kWh/day then 5c. No controlled-load version.
             'CovaU SolarMax (Ausgrid, TOU)': {
                 rateType: 'tou', daily: 152.00, feedIn: 5.0, cl: 28.02, clock: 'local',
@@ -187,29 +481,124 @@
                     offpeak: { rate: 28.02 }
                 },
                 feedInWindows: [{ rate: 15.0, start: '18:00', end: '21:00', days: ALL_DAYS, capKwh: 30, overRate: 5.0 }],
-                demand: { e: false }, asAt: '2026-07-07'
+                demand: { e: false }, asAt: '2026-10-01'
             },
-            // GloBird Four4Free (EA025, WATTever 15 Oct 2026): free 11am–3pm to 50 kWh/day,
-            // 8c FIT 4–11pm only. Peak assumed 3–9pm (Ausgrid EA025 peak).
-            'GloBird Four4Free (Ausgrid, TOU)': {
-                rateType: 'tou', daily: 181.39, feedIn: 0, cl: 23.47, clock: 'local',
+            'CovaU SolarMax (Endeavour, TOU)': {
+                rateType: 'tou', daily: 167.99, feedIn: 5.0, cl: 28.47, clock: 'local',
                 tou: {
-                    free: { rate: 0, capKwh: 50, windows: [{ start: '11:00', end: '15:00', days: ALL_DAYS }] },
-                    peak: { rate: 49.08, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
-                    offpeak: { rate: 24.54 }
+                    free: { rate: 0, capKwh: 50, windows: [{ start: '11:00', end: '14:00', days: ALL_DAYS }] },
+                    superOffpeak: { rate: 16.50, windows: [{ start: '00:00', end: '06:00', days: ALL_DAYS }] },
+                    peak: { rate: 46.31, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 38.53 }
                 },
-                feedInWindows: [{ rate: 8.0, start: '16:00', end: '23:00', days: ALL_DAYS }],
-                demand: { e: false }, asAt: '2026-10-15'
+                feedInWindows: [{ rate: 15.0, start: '18:00', end: '21:00', days: ALL_DAYS, capKwh: 30, overRate: 5.0 }],
+                demand: { e: false }, asAt: '2026-10-01'
             },
-            // OVO The Free 4 Plan: free 11am–3pm with no cap, 1c FIT.
+            'CovaU SolarMax (Essential Energy, TOU)': {
+                rateType: 'tou', daily: 230.00, feedIn: 5.0, cl: 24.59, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 50, windows: [{ start: '11:00', end: '14:00', days: ALL_DAYS }] },
+                    superOffpeak: { rate: 16.50, windows: [{ start: '00:00', end: '06:00', days: ALL_DAYS }] },
+                    peak: { rate: 45.33, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 27.48 }
+                },
+                feedInWindows: [{ rate: 15.0, start: '18:00', end: '21:00', days: ALL_DAYS, capKwh: 30, overRate: 5.0 }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            // GloBird Four4Free (AER CDR, effective 30 Nov 2026): free 11am–3pm to 30 kWh/day (22c over cap),
+            // peak 4–11pm, evening FiT 4–11pm for first 30 kWh/day (before optional 3% pay-on-time/DD discounts).
+            'GloBird Four4Free (Ausgrid, TOU)': {
+                rateType: 'tou', daily: 198.00, feedIn: 0, cl: 28.60, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 30, windows: [{ start: '11:00', end: '15:00', days: ALL_DAYS }] },
+                    peak: { rate: 56.10, windows: [{ start: '16:00', end: '23:00', days: ALL_DAYS }] },
+                    shoulder: {
+                        rate: 37.40,
+                        windows: [
+                            { start: '15:00', end: '16:00', days: ALL_DAYS },
+                            { start: '23:00', end: '11:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 22.00 }
+                },
+                feedInWindows: [{ rate: 8.0, start: '16:00', end: '23:00', days: ALL_DAYS, capKwh: 30, overRate: 5.0 }],
+                demand: { e: false }, asAt: '2026-11-30'
+            },
+            'GloBird Four4Free (Endeavour, TOU)': {
+                rateType: 'tou', daily: 220.00, feedIn: 0, cl: 30.80, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 30, windows: [{ start: '11:00', end: '15:00', days: ALL_DAYS }] },
+                    peak: { rate: 53.90, windows: [{ start: '16:00', end: '23:00', days: ALL_DAYS }] },
+                    shoulder: {
+                        rate: 38.50,
+                        windows: [
+                            { start: '15:00', end: '16:00', days: ALL_DAYS },
+                            { start: '23:00', end: '11:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 22.00 }
+                },
+                feedInWindows: [{ rate: 10.0, start: '16:00', end: '23:00', days: ALL_DAYS, capKwh: 30, overRate: 6.0 }],
+                demand: { e: false }, asAt: '2026-11-30'
+            },
+            'GloBird Four4Free (Essential Energy, TOU)': {
+                rateType: 'tou', daily: 297.00, feedIn: 0, cl: 30.80, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 30, windows: [{ start: '11:00', end: '15:00', days: ALL_DAYS }] },
+                    peak: { rate: 59.40, windows: [{ start: '16:00', end: '23:00', days: ALL_DAYS }] },
+                    shoulder: {
+                        rate: 41.80,
+                        windows: [
+                            { start: '15:00', end: '16:00', days: ALL_DAYS },
+                            { start: '23:00', end: '11:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 22.00 }
+                },
+                feedInWindows: [{ rate: 10.0, start: '16:00', end: '23:00', days: ALL_DAYS, capKwh: 30, overRate: 6.0 }],
+                demand: { e: false }, asAt: '2026-11-30'
+            },
+            // OVO The Free 4 Plan (AER CDR, effective 1 Oct 2026): free 11am–3pm with no cap, 1c FIT.
             'OVO The Free 4 Plan (Ausgrid, TOU)': {
-                rateType: 'tou', daily: 193.95, feedIn: 1.0, cl: 19.31, clock: 'local',
+                rateType: 'tou', daily: 206.29, feedIn: 1.0, cl: 19.30, clock: 'local',
                 tou: {
                     free: { rate: 0, windows: [{ start: '11:00', end: '15:00', days: ALL_DAYS }] },
-                    peak: { rate: 63.21, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
+                    peak: { rate: 63.21, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS, months: AUSGRID_SEASONS }] },
                     offpeak: { rate: 25.23 }
                 },
-                demand: { e: false }, asAt: '2026-10-15'
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'OVO The Free 4 Plan (Endeavour, TOU)': {
+                rateType: 'tou', daily: 216.60, feedIn: 1.0, cl: 20.64, clock: 'local',
+                tou: {
+                    free: { rate: 0, windows: [{ start: '11:00', end: '15:00', days: ALL_DAYS }] },
+                    peak: { rate: 50.29, windows: [{ start: '16:00', end: '20:00', days: WEEKDAYS }] },
+                    shoulder: {
+                        rate: 38.54,
+                        windows: [
+                            { start: '20:00', end: '10:00', days: ALL_DAYS },
+                            { start: '15:00', end: '16:00', days: ALL_DAYS },
+                            { start: '16:00', end: '20:00', days: WEEKENDS }
+                        ]
+                    },
+                    offpeak: { rate: 13.33 }
+                },
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'OVO The Free 4 Plan (Essential Energy, TOU)': {
+                rateType: 'tou', daily: 318.48, feedIn: 1.0, cl: 19.89, clock: 'local',
+                tou: {
+                    free: { rate: 0, windows: [{ start: '11:00', end: '15:00', days: ALL_DAYS }] },
+                    peak: {
+                        rate: 42.11,
+                        windows: [
+                            { start: '07:00', end: '10:00', days: ALL_DAYS },
+                            { start: '15:00', end: '22:00', days: ALL_DAYS }
+                        ]
+                    },
+                    offpeak: { rate: 24.13 }
+                },
+                demand: { e: false }, asAt: '2026-10-01'
             },
             // Solar Sharer Offer, AER 2026-27 maximum (Ausgrid): free 11am–2pm to 24 kWh/day,
             // peak 3–9pm in Nov–Mar and Jun–Aug only, no feed-in tariff.
@@ -217,7 +606,7 @@
                 rateType: 'tou', daily: 176.41, feedIn: 0, cl: 19.31, clock: 'local',
                 tou: {
                     free: { rate: 0, capKwh: 24, windows: [{ start: '11:00', end: '14:00', days: ALL_DAYS }] },
-                    peak: { rate: 63.72, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS, months: [11, 12, 1, 2, 3, 6, 7, 8] }] },
+                    peak: { rate: 63.72, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS, months: AUSGRID_SEASONS }] },
                     offpeak: { rate: 27.56 }
                 },
                 demand: { e: false }, asAt: AS_AT
@@ -294,38 +683,63 @@
                 },
                 demand: { e: false }, asAt: AS_AT
             },
+            'AGL Smart Saver (Energex, Flat)': {
+                rateType: 'flat', daily: 182.41, flat: 26.56, feedIn: 3.0, cl: 15.59,
+                demand: { e: false }, asAt: '2026-11-10'
+            },
+            'AGL Smart Saver (Energex, TOU)': {
+                rateType: 'tou', daily: 168.96, feedIn: 3.0, cl: 15.59, clock: 'local',
+                tou: {
+                    peak: { rate: 45.39, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
+                    shoulder: { rate: 24.02, windows: [{ start: '21:00', end: '11:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 6.63 }
+                },
+                demand: { e: false }, asAt: '2026-11-10'
+            },
+            'AGL Three for Free (Energex, TOU)': {
+                rateType: 'tou', daily: 176.07, feedIn: 0, cl: 16.41, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 24, windows: [{ start: '11:00', end: '14:00', days: ALL_DAYS }] },
+                    peak: { rate: 48.90, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
+                    shoulder: { rate: 26.41, windows: [{ start: '21:00', end: '11:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 8.10 }
+                },
+                feedInWindows: [{ rate: 15.0, start: '17:00', end: '21:00', days: ALL_DAYS }],
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            // EnergyAustralia Flexi Plan (AER CDR, effective 5 Nov 2026; net of 6% guaranteed discount).
             'EnergyAustralia Flexi Plan (Energex, Flat)': {
-                rateType: 'flat', daily: 174.56, flat: 25.43, feedIn: 4.0, cl: 14.94,
-                demand: { e: false }, asAt: '2026-09-13'
+                rateType: 'flat', daily: 180.49, flat: 26.30, feedIn: 4.0, cl: 15.45,
+                demand: { e: false }, asAt: '2026-11-05'
             },
             'Origin Go Variable (Energex, Flat)': {
-                rateType: 'flat', daily: 167.58, flat: 24.41, feedIn: 3.0, cl: 14.31,
-                demand: { e: false }, asAt: '2026-09-13'
+                rateType: 'flat', daily: 184.34, flat: 26.85, feedIn: 3.0, cl: 15.74,
+                demand: { e: false }, asAt: '2026-10-01'
             },
             'Origin Go Variable (Energex, TOU)': {
-                rateType: 'tou', daily: 155.19, feedIn: 3.0, cl: 14.31, clock: 'local',
+                rateType: 'tou', daily: 170.71, feedIn: 3.0, cl: 15.74, clock: 'local',
                 tou: {
-                    peak: { rate: 41.70, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
-                    shoulder: { rate: 22.08, windows: [{ start: '21:00', end: '11:00', days: ALL_DAYS }] },
-                    offpeak: { rate: 6.10 }
+                    peak: { rate: 45.87, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
+                    shoulder: { rate: 24.29, windows: [{ start: '21:00', end: '11:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 6.71 }
                 },
-                demand: { e: false }, asAt: '2026-09-13'
+                demand: { e: false }, asAt: '2026-10-01'
             },
             'OVO The One Plan (Energex, Flat)': {
-                rateType: 'flat', daily: 137.90, flat: 24.66, feedIn: 2.0, cl: 14.93,
-                demand: { e: false }, asAt: MARKET
+                rateType: 'flat', daily: 151.69, flat: 27.13, feedIn: 2.0, cl: 16.42,
+                demand: { e: false }, asAt: '2026-10-01'
             },
             'OVO The One Plan (Energex, TOU)': {
-                rateType: 'tou', daily: 127.73, feedIn: 2.0, cl: 14.93, clock: 'local',
+                rateType: 'tou', daily: 140.50, feedIn: 2.0, cl: 16.42, clock: 'local',
                 tou: {
-                    peak: { rate: 42.13, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
+                    peak: { rate: 46.34, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
                     shoulder: {
-                        rate: 22.30,
+                        rate: 24.53,
                         windows: [{ start: '21:00', end: '11:00', days: ALL_DAYS }]
                     },
-                    offpeak: { rate: 6.15 }
+                    offpeak: { rate: 6.76 }
                 },
-                demand: { e: false }, asAt: MARKET
+                demand: { e: false }, asAt: '2026-10-01'
             }
         },
         SA: {
@@ -366,62 +780,99 @@
                 },
                 demand: { e: false }, asAt: AS_AT
             },
+            'AGL Smart Saver (SA Power Networks, Flat)': {
+                rateType: 'flat', daily: 171.04, flat: 39.81, feedIn: 1.0, cl: 21.10,
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Smart Saver (SA Power Networks, TOU)': {
+                rateType: 'tou', daily: 171.04, feedIn: 1.0, cl: 21.10, clock: 'local',
+                tou: {
+                    peak: {
+                        rate: 53.41,
+                        windows: [
+                            { start: '06:00', end: '10:00', days: ALL_DAYS },
+                            { start: '16:00', end: '00:00', days: ALL_DAYS }
+                        ]
+                    },
+                    shoulder: { rate: 16.18, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 30.92 }
+                },
+                demand: { e: false }, asAt: '2026-10-01'
+            },
+            'AGL Three for Free (SA Power Networks, TOU)': {
+                rateType: 'tou', daily: 178.24, feedIn: 0, cl: 22.21, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 24, windows: [{ start: '12:00', end: '15:00', days: ALL_DAYS }] },
+                    peak: {
+                        rate: 58.84,
+                        windows: [
+                            { start: '06:00', end: '10:00', days: ALL_DAYS },
+                            { start: '16:00', end: '00:00', days: ALL_DAYS }
+                        ]
+                    },
+                    shoulder: { rate: 19.66, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 35.17 }
+                },
+                feedInWindows: [{ rate: 15.0, start: '17:00', end: '21:00', days: ALL_DAYS }],
+                demand: { e: false }, asAt: '2026-10-19'
+            },
+            // EnergyAustralia Flexi Plan (AER CDR, effective 1 Oct 2026; net of 7% guaranteed discount).
             'EnergyAustralia Flexi Plan (SA Power Networks, Flat)': {
-                rateType: 'flat', daily: 163.68, flat: 38.10, feedIn: 3.0, cl: 20.22,
-                demand: { e: false }, asAt: '2026-09-14'
+                rateType: 'flat', daily: 167.45, flat: 38.98, feedIn: 3.0, cl: 20.69,
+                demand: { e: false }, asAt: '2026-10-01'
             },
             'EnergyAustralia Flexi Plan (SA Power Networks, TOU)': {
-                rateType: 'tou', daily: 163.68, feedIn: 3.0, cl: 20.22, clock: 'local',
+                rateType: 'tou', daily: 167.45, feedIn: 3.0, cl: 20.69, clock: 'local',
                 tou: {
                     peak: {
-                        rate: 51.11,
+                        rate: 52.29,
                         windows: [
                             { start: '06:00', end: '10:00', days: ALL_DAYS },
                             { start: '16:00', end: '00:00', days: ALL_DAYS }
                         ]
                     },
-                    shoulder: { rate: 15.49, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
-                    offpeak: { rate: 29.59 }
+                    shoulder: { rate: 15.85, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 30.27 }
                 },
-                demand: { e: false }, asAt: '2026-09-14'
+                demand: { e: false }, asAt: '2026-10-01'
             },
             'Origin Go Variable (SA Power Networks, Flat)': {
-                rateType: 'flat', daily: 155.50, flat: 36.20, feedIn: 4.4, cl: 19.16,
-                demand: { e: false }, asAt: '2026-09-13'
+                rateType: 'flat', daily: 171.05, flat: 39.82, feedIn: 2.0, cl: 21.08,
+                demand: { e: false }, asAt: '2026-10-01'
             },
             'Origin Go Variable (SA Power Networks, TOU)': {
-                rateType: 'tou', daily: 155.50, feedIn: 4.4, cl: 19.16, clock: 'local',
+                rateType: 'tou', daily: 171.05, feedIn: 2.0, cl: 21.08, clock: 'local',
                 tou: {
                     peak: {
-                        rate: 48.55,
+                        rate: 53.41,
                         windows: [
                             { start: '06:00', end: '10:00', days: ALL_DAYS },
                             { start: '16:00', end: '00:00', days: ALL_DAYS }
                         ]
                     },
-                    shoulder: { rate: 14.72, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
-                    offpeak: { rate: 28.11 }
+                    shoulder: { rate: 16.19, windows: [{ start: '10:00', end: '16:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 30.92 }
                 },
-                demand: { e: false }, asAt: '2026-09-13'
+                demand: { e: false }, asAt: '2026-10-01'
             },
             'Red Energy Living Energy Saver (SA Power Networks, Flat)': {
-                rateType: 'flat', daily: 110.00, flat: 37.90, feedIn: 2.0, cl: 20.23,
+                rateType: 'flat', daily: 121.00, flat: 41.69, feedIn: 2.0, cl: 22.25,
                 demand: { e: false }, asAt: AS_AT
             },
             'Red Energy Living Energy Saver (SA Power Networks, TOU)': {
-                rateType: 'tou', daily: 108.50, feedIn: 2.0, cl: 20.23, clock: 'local',
+                rateType: 'tou', daily: 119.35, feedIn: 2.0, cl: 22.25, clock: 'local',
                 tou: {
                     peak: {
-                        rate: 48.00,
+                        rate: 52.80,
                         windows: [
                             { start: '06:00', end: '10:00', days: ALL_DAYS },
                             { start: '15:00', end: '01:00', days: ALL_DAYS }
                         ]
                     },
-                    shoulder: { rate: 20.98, windows: [{ start: '10:00', end: '15:00', days: ALL_DAYS }] },
-                    offpeak: { rate: 26.62 }
+                    shoulder: { rate: 23.08, windows: [{ start: '10:00', end: '15:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 29.28 }
                 },
-                demand: { e: false }, asAt: AS_AT
+                demand: { e: false }, asAt: '2026-11-17'
             }
         },
         TAS: {
@@ -510,22 +961,45 @@
                 },
                 demand: { e: false }, asAt: AS_AT
             },
+            'AGL Smart Saver (CitiPower, Flat)': {
+                rateType: 'flat', daily: 104.17, flat: 22.32, feedIn: 0.5, cl: 14.27,
+                demand: { e: false }, asAt: '2026-09-30'
+            },
+            'AGL Smart Saver (CitiPower, TOU)': {
+                rateType: 'tou', daily: 104.18, feedIn: 0.5, cl: 14.27, clock: 'local',
+                tou: {
+                    peak: { rate: 30.58, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 18.24 }
+                },
+                demand: { e: false }, asAt: '2026-09-30'
+            },
+            'AGL Three for Free (CitiPower, TOU)': {
+                rateType: 'tou', daily: 119.92, feedIn: 0, cl: 16.59, clock: 'local',
+                tou: {
+                    free: { rate: 0, capKwh: 24, windows: [{ start: '11:00', end: '14:00', days: ALL_DAYS }] },
+                    peak: { rate: 40.36, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
+                    shoulder: { rate: 23.21, windows: [{ start: '21:00', end: '11:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 18.63 }
+                },
+                feedInWindows: [{ rate: 15.0, start: '17:00', end: '21:00', days: ALL_DAYS }],
+                demand: { e: false }, asAt: '2026-09-30'
+            },
             'OVO The One Plan (CitiPower, Flat)': {
-                rateType: 'flat', daily: 90.30, flat: 19.35, feedIn: 1.0, cl: 12.36,
-                demand: { e: false }, asAt: '2026-08-07'
+                rateType: 'flat', daily: 92.06, flat: 19.72, feedIn: 1.4, cl: 12.61,
+                demand: { e: false }, asAt: '2026-10-29'
             },
             'OVO The One Plan (CitiPower, TOU)': {
-                rateType: 'tou', daily: 92.50, feedIn: 1.0, cl: 12.36, clock: 'local',
+                rateType: 'tou', daily: 94.48, feedIn: 1.4, cl: 12.94, clock: 'local',
                 tou: {
-                    peak: { rate: 29.25, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
-                    shoulder: { rate: 9.00, windows: [{ start: '11:00', end: '16:00', days: ALL_DAYS }] },
-                    offpeak: { rate: 16.16 }
+                    peak: { rate: 29.88, windows: [{ start: '16:00', end: '21:00', days: ALL_DAYS }] },
+                    shoulder: { rate: 9.90, windows: [{ start: '11:00', end: '16:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 16.51 }
                 },
-                demand: { e: false }, asAt: '2026-08-07'
+                demand: { e: false }, asAt: '2026-10-29'
             },
             'Red Energy Living Energy Saver (CitiPower, Flat)': {
-                rateType: 'flat', daily: 99.80, flat: 21.98, feedIn: 1.0, cl: 12.36,
-                demand: { e: false }, asAt: MARKET
+                rateType: 'flat', daily: 109.78, flat: 23.70, feedIn: 1.0, cl: 18.11,
+                demand: { e: false }, asAt: '2026-10-13'
             }
         },
         WA: {
