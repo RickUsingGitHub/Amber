@@ -93,7 +93,7 @@ const cl = items.find((i) => i.channelType === 'controlledLoad');
 assert(near(cl.perKwh, (1.048 * 10 + 2.97 + 2.97) * 1.1), 'controlled load at EA030');
 // January is daylight saving: NEM 11:00–11:30 is local 12:00–12:30 (export charge); NEM 15:30–16:00 is local 16:30 (reward).
 const fiAt = (nemEnd) => items.find((i) => i.channelType === 'feedIn' && i.nemTime === `2026-01-15T${nemEnd}:00+10:00`);
-assert(near(fiAt('11:30').perKwh, -10.48 + 1.23), 'midday export carries the EA029 charge (settled on the bill)');
+assert(near(fiAt('11:30').perKwh, -10.48 + 1.232), 'midday export carries the EA029 charge (settled on the bill)');
 assert(near(fiAt('16:00').perKwh, -10.48 - 3.86), 'evening export gets the EA029 reward');
 assert(near(fiAt('03:00').perKwh, -10.48), 'other exports at the wholesale price');
 const flagged = gen.filter((i) => i.tariffInformation && i.tariffInformation.demandWindow);
@@ -207,8 +207,19 @@ const summaryTxt = Amber.formatShareSummaryText({
     startDate: '2026-01-01', endDate: '2026-01-31', numDays: 31, planName: 'Flat Plan',
     amberTotal: 80, otherTotal: 100, importKwh: 300, exportKwh: 120
 });
-assert(summaryTxt.includes('Amber was $20.00 (20.0%) cheaper than Flat Plan') && !summaryTxt.includes('4102000001'),
-    'formatShareSummaryText produces privacy-safe plain-English summary');
+assert(summaryTxt.includes('1 Jan 2026 to 31 Jan 2026')
+    && summaryTxt.includes('Amber was $20.00 (20.0%) cheaper than Flat Plan')
+    && !summaryTxt.includes('4102000001'),
+'formatShareSummaryText produces privacy-safe plain-English summary');
+
+const provisionalTxt = Amber.formatShareSummaryText({
+    startDate: '2026-01-01', endDate: '2026-01-31', numDays: 31, missingDays: 5, dataDays: 26,
+    gstInclusive: false, planName: 'Flat Plan', amberTotal: 80, otherTotal: 100, importKwh: 260, exportKwh: 100
+});
+assert(provisionalTxt.includes('26 of 31 days with readings')
+    && provisionalTxt.includes('(ex GST)')
+    && provisionalTxt.includes('Incomplete comparison (5 days missing) — savings are provisional.'),
+'formatShareSummaryText flags incomplete comparisons and ex-GST totals');
 
 // ---- Estimated and substituted readings in a NEM12 file ----
 assert(items.every((i) => i.quality === 'billable'), 'actual (A) readings stay billable');

@@ -146,7 +146,7 @@ assert(plans.some((p) => p.config.tou && p.config.tou.free && p.config.tou.free.
     const unpriced = Amber.fillPlannerExportPrices(year, { net: Amber.NETWORKS.ausgrid, exportCode: 'EA029', prices });
     const noonSlot = year.dates.indexOf('2026-06-15') * 48 + 25; // 12:30–13:00 NEM = local in June
     const nightSlot = year.dates.indexOf('2026-06-15') * 48 + 4;
-    assert(unpriced === 0 && near(year.amberExp[noonSlot], -1.048 * 8 + 1.23) && near(year.amberExp[nightSlot], -1.048 * 8),
+    assert(unpriced === 0 && near(year.amberExp[noonSlot], -1.048 * 8 + 1.232) && near(year.amberExp[nightSlot], -1.048 * 8),
         `feed-in rebuilt: −LF × wholesale + EA029 band (${year.amberExp[noonSlot].toFixed(3)} at midday)`);
 }
 
@@ -885,6 +885,76 @@ assert(plans.some((p) => p.config.tou && p.config.tou.free && p.config.tou.free.
         const juneSlot36 = unwNb.year.imp[year.dates.indexOf('2026-06-15') * 48 + 36];
         assert(near(juneSlot36, 1.2, 0.15),
             `unwind neighbour prior ratio avoids 3.2x double-inflation on 18:00 slot (${juneSlot36.toFixed(2)} kWh vs 1.2 neighbour)`);
+    }
+
+    // 22. TOU plan with cl: 0 falls back to off-peak rate in planRateCard (parity with costs.js).
+    {
+        const touNoCl = {
+            rateType: 'tou', daily: 100, feedIn: 5, cl: 0, clock: 'local',
+            tou: { peak: { rate: 50, windows: [{ start: '15:00', end: '21:00', days: [0, 1, 2, 3, 4, 5, 6] }] }, offpeak: { rate: 24.34 } }
+        };
+        const cardNoCl = Amber.planRateCard(year, touNoCl, 'WA');
+        assert(near(cardNoCl.clRate, 24.34, 1e-6), `TOU plan with cl=0 falls back to offpeak rate (${cardNoCl.clRate})`);
+    }
+
+    // 23. Battery DP with !curtailNegative, negative feed-in, and clipped solar still charges to avoid export fees.
+    {
+        const clipNegYear = { days: 1, n: 48 };
+        const clipNegImp = new Float64Array(48);
+        const clipNegExp = new Float64Array(48);
+        clipNegExp[24] = 3.0; // 0.5 kWh clipped (> 2.5 kWh export cap) + 2.5 kWh exportable at -20 c/kWh
+        const clipNegBuy = new Float64Array(48).fill(30);
+        const clipNegSell = new Float64Array(48).fill(5);
+        clipNegSell[24] = -20;
+        const clipNegPrices = { buy: clipNegBuy, sell: clipNegSell, shadow: new Float64Array(48), noGrid: new Uint8Array(48), curtailNegative: false };
+        const clipNegCap = new Float64Array(48).fill(2.5);
+        const clipNegSim = Amber.simulateBattery(clipNegYear, { imp: clipNegImp, exp: clipNegExp, expCap: clipNegCap }, clipNegPrices, { kwh: 10, kw: 5, rte: 0.9, wear: 2, foresight: 'optimal' });
+        assert(clipNegSim.charged > 2.0 && clipNegSim.exp[24] < 0.6,
+            `!curtailNegative with clipped solar + negative FiT charges battery (charged=${clipNegSim.charged.toFixed(2)}, exp[24]=${clipNegSim.exp[24].toFixed(2)})`);
+    }
+
+    // 24. Ausgrid NEM12 without existing solar gets EA029 BEL settlement when fillPlannerExportPrices embeds EA029.
+    {
+        const noSolSite = { id: 'local-aus', network: 'Ausgrid', local: true, channels: [{ identifier: 'E1', type: 'general', tariff: 'EA025' }], estimate: { tariffCode: 'EA025', exportCode: '' } };
+        const noSolYear = Object.assign({}, year, { amberExp: new Float64Array(year.n).fill(NaN), exportTariffCode: undefined });
+        Amber.fillPlannerExportPrices(noSolYear, { net: Amber.NETWORKS.ausgrid, exportCode: 'EA029', prices: null });
+        const noSolModel = Amber.amberPlannerModel(noSolYear, noSolSite, { connectionCents: 100, subscriptionCents: 75, demandCents: 0 });
+        assert(noSolYear.exportTariffCode === 'EA029' && noSolModel.tariff && noSolModel.tariff.belKwhPerDay === 6.83,
+            'Ausgrid NEM12 without existing solar resolves EA029 BEL settlement after fillPlannerExportPrices');
+    }
+
+    // 25. Two-way export tariffs with freeKwhPerDay (e.g. SAPN RTOU 9 kWh/day) refund free allowance in amberCardCost & battery prices.
+    {
+        const rtouNet = Amber.NETWORKS.sapn;
+        const rtouSite = { id: 'local-sapn', network: 'SA Power Networks', local: true, channels: [{ identifier: 'E1', type: 'general', tariff: 'RTOU' }], estimate: { tariffCode: 'RTOU', exportCode: '' } };
+        const rtouYear = Object.assign({}, year, {
+            amberExp: new Float64Array(year.n).fill(NaN),
+            exportTariffCode: undefined,
+            dailyExportFree: undefined
+        });
+        const zeroPrices = { [year.dates[0].substring(0, 7)]: new Array(31 * 288).fill(0) }; // 0 c/kWh wholesale on first month
+        Amber.fillPlannerExportPrices(rtouYear, { net: rtouNet, exportCode: '', exportSpec: rtouNet.tariffs.RTOU.export, prices: zeroPrices });
+        const rtouModel = Amber.amberPlannerModel(rtouYear, rtouSite, { connectionCents: 0, subscriptionCents: 0, demandCents: 0 });
+        const rtouImp = new Float64Array(year.n);
+        const rtouExp = new Float64Array(year.n);
+        // Day 0 (2025-07-..): export 6 kWh midday (<= 9 kWh free -> $0.00); Day 1: export 14 kWh midday (9 free, 5 @ 1c = $0.05).
+        rtouExp[24] = 6;
+        rtouExp[48 + 24] = 14;
+        const c0 = Amber.amberCardCost(rtouYear, rtouModel, rtouImp, rtouExp, null, { from: 0, to: 0 });
+        const c1 = Amber.amberCardCost(rtouYear, rtouModel, rtouImp, rtouExp, null, { from: 1, to: 1 });
+        const rtouBatP = Amber.plannerBatteryPrices(rtouYear, { name: 'Amber', amber: true }, null, rtouModel);
+        assert(rtouYear.dailyExportFree && rtouYear.dailyExportFree.freeKwhPerDay === 9
+            && near(c0.feedIn, 0, 1e-6) && near(c1.feedIn, 0.05, 1e-6) && near(rtouBatP.sell[24], 0, 1e-6),
+            `SAPN RTOU freeKwhPerDay=9 refunds 6 kWh ($${c0.feedIn.toFixed(2)}), charges 5 kWh overage ($${c1.feedIn.toFixed(2)})`);
+    }
+
+    // 26. plannerExtraLoads respects explicit gas.centsPerMJ = 0 instead of falling back to 4.5.
+    {
+        const zeroGas = Amber.plannerExtraLoads(year, {
+            hotWater: { from: 'gas', people: 3, runAt: 'solar' },
+            gas: { heatingMJ: 5000, cooking: true, allGone: false, centsPerMJ: 0 }
+        }, 'Australia/Sydney');
+        assert(zeroGas.gasSaving === 0 && zeroGas.kwh.heating > 0, `explicit centsPerMJ=0 gives $0 gas saving (got ${zeroGas.gasSaving})`);
     }
 }
 

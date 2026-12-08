@@ -19,9 +19,10 @@
         const tooltipRect = tooltip.getBoundingClientRect();
         let top = cellRect.top + window.scrollY - (tooltipRect.height / 2) + (cellRect.height / 2);
         let left = cellRect.right + window.scrollX + 10;
-        if (left + tooltipRect.width > window.innerWidth) {
+        if (left + tooltipRect.width > window.scrollX + window.innerWidth) {
             left = cellRect.left + window.scrollX - tooltipRect.width - 10;
         }
+        if (left < window.scrollX + 10) left = window.scrollX + 10;
         if (top < window.scrollY) top = window.scrollY + 10;
         if (top + tooltipRect.height > window.scrollY + window.innerHeight) {
             top = window.scrollY + window.innerHeight - tooltipRect.height - 10;
@@ -250,6 +251,10 @@
         const gst = context.gstInclusive !== false;
         container.innerHTML = '';
         container.className = 'relative space-y-6 max-h-[80vh] overflow-y-auto pr-2';
+        if (!container.dataset.scrollTooltipBound) {
+            container.dataset.scrollTooltipBound = '1';
+            container.addEventListener('scroll', Amber.hideTooltip, { passive: true });
+        }
         const availableDateSet = new Set(Object.keys(context.dailySummaries));
         const allDates = [...availableDateSet].sort();
         if (allDates.length === 0) {
@@ -307,7 +312,7 @@
                 const monthContainer = document.createElement('div');
                 monthContainer.innerHTML = `
                     <div class="flex justify-between items-center mb-2 flex-wrap">
-                        <h3 class="text-lg font-bold text-gray-800 mr-4 cursor-pointer hover:underline" data-month-key="${monthKey}">${monthName}</h3>
+                        <h3 class="text-lg font-bold text-gray-800 mr-4 cursor-pointer hover:underline" data-month-key="${monthKey}" tabindex="0">${monthName}</h3>
                         ${summaryHtml}
                     </div>
                     <div class="grid grid-cols-7 gap-2 text-center font-semibold mb-1 text-sm text-gray-500">
@@ -321,6 +326,8 @@
                 const monthHeader = monthContainer.querySelector('h3');
                 monthHeader.addEventListener('mouseenter', (e) => Amber.showMonthTooltip(e.currentTarget, context));
                 monthHeader.addEventListener('mouseleave', Amber.hideTooltip);
+                monthHeader.addEventListener('focus', (e) => Amber.showMonthTooltip(e.currentTarget, context));
+                monthHeader.addEventListener('blur', Amber.hideTooltip);
 
                 const firstDayOfMonth = new Date(year, month, 1);
                 const startingDayOfWeek = (firstDayOfMonth.getDay() + 6) % 7;

@@ -240,6 +240,49 @@ assert(near(row.shifted[1], 30 * (1.52 - 15 * 0.15)), `month total at 20 kWh/day
         const resCap = Amber.redispatchForPlan(channels(dayData('2026-10-14', { '12:00': 1, '19:00': 10 })), oneSlotPlan, 'NSW', { budgetKwh: 20, rte: 100, windowKw: 5, exportKw: 5 });
         const slot12 = resCap.channels.E1.usageData.find((it) => Amber.timeInWindow(Amber.getClockParts(it.nemTime, oneSlotPlan), '12:00', '12:30'));
         assert(slot12 && near(slot12.kwh, 2.5), `per-slot import capped at windowKw (got ${slot12 && slot12.kwh} kWh, want 2.5)`);
+
+        // Capped free window with solar exports: non-exporting slots never push grid import over freeCap.
+        const capPlan = {
+            rateType: 'tou', clock: 'local', timeZone: 'Australia/Sydney', daily: 100, feedIn: 0,
+            tou: {
+                free: { rate: 0, capKwh: 10, windows: [{ start: '11:00', end: '14:00', days: [0, 1, 2, 3, 4, 5, 6] }] },
+                offpeak: { rate: 30 }
+            }
+        };
+        const dayWithSolar = dayData('2026-10-14', { '19:00': 14 }, { '12:00': 4 });
+        const resFreeCap = Amber.redispatchForPlan(channels(dayWithSolar), capPlan, 'NSW', { budgetKwh: 14, rte: 100, windowKw: 10, exportKw: 5 });
+        const freeGridImport = resFreeCap.channels.E1.usageData
+            .filter((it) => Amber.timeInWindow(Amber.getClockParts(it.nemTime, capPlan), '11:00', '14:00'))
+            .reduce((acc, it) => acc + it.kwh, 0);
+        const remSolar12 = resFreeCap.channels.B1.usageData
+            .filter((it) => Amber.timeInWindow(Amber.getClockParts(it.nemTime, capPlan), '11:00', '14:00'))
+            .reduce((acc, it) => acc + it.kwh, 0);
+        assert(freeGridImport <= 10 + 1e-6 && remSolar12 < 0.01,
+            `capped free window absorbs solar instead of exceeding freeCap (grid=${freeGridImport.toFixed(2)} <= 10, remSolar=${remSolar12.toFixed(2)})`);
+
+        // windowKw = 0 absorbs solar exports only and adds zero grid import.
+        const resZeroKw = Amber.redispatchForPlan(channels(dayWithSolar), capPlan, 'NSW', { budgetKwh: 10, rte: 100, windowKw: 0, exportKw: 5 });
+        const zeroKwGrid = resZeroKw.channels.E1.usageData
+            .filter((it) => Amber.timeInWindow(Amber.getClockParts(it.nemTime, capPlan), '11:00', '14:00'))
+            .reduce((acc, it) => acc + it.kwh, 0);
+        assert(near(zeroKwGrid, 0, 1e-6), `windowKw=0 adds zero grid import (got ${zeroKwGrid.toFixed(2)})`);
+
+        // 3-pass spreadCapped shares remaining gridCapRoom evenly across two exporting slots after absorbing solar.
+        const twoSlotPlan = {
+            rateType: 'tou', clock: 'local', timeZone: 'Australia/Sydney', daily: 100, feedIn: 0,
+            tou: {
+                free: {
+                    rate: 0, capKwh: 8,
+                    windows: [{ start: '12:00', end: '13:00', days: [0, 1, 2, 3, 4, 5, 6] }]
+                },
+                offpeak: { rate: 30 }
+            }
+        };
+        const twoSolarDay = dayData('2026-10-14', { '19:00': 10 }, { '12:00': 1, '12:30': 1 });
+        const resEven = Amber.redispatchForPlan(channels(twoSolarDay), twoSlotPlan, 'NSW', { budgetKwh: 10, rte: 100, windowKw: 10, exportKw: 5 });
+        const freeItems = resEven.channels.E1.usageData.filter((it) => Amber.timeInWindow(Amber.getClockParts(it.nemTime, twoSlotPlan), '12:00', '13:00'));
+        assert(freeItems.length === 2 && near(freeItems[0].kwh, 4) && near(freeItems[1].kwh, 4),
+            `spreadCapped shares remaining gridCapRoom evenly across exporting slots (${freeItems.map((it) => it.kwh.toFixed(2)).join(', ')})`);
     }
 
     if (failed) {

@@ -73,6 +73,8 @@
                     <th class="px-1.5 sm:px-4 py-2 text-right text-xs font-medium text-gray-500 uppercase">Cost for these dates</th>
                 </tr>
             </thead><tbody class="bg-white divide-y divide-gray-200">`;
+        const missingDays = (state.lastResultDataPayload && state.lastResultDataPayload.missingDays) || 0;
+        const provNote = missingDays ? ' (provisional — missing days)' : '';
         rows.forEach((row) => {
             let colorCls = 'text-gray-900';
             let hoverTitle = 'Amber Electric for these dates';
@@ -80,12 +82,12 @@
                 const diff = amberTotal - row.total;
                 if (diff >= 0.01) {
                     colorCls = 'text-red-700';
-                    hoverTitle = `${Amber.money(diff)} cheaper than Amber — tap to show in full above`;
+                    hoverTitle = `${Amber.money(diff)} cheaper than Amber${provNote} — tap to show in full above`;
                 } else if (diff <= -0.01) {
                     colorCls = 'text-green-700';
-                    hoverTitle = `${Amber.money(Math.abs(diff))} more than Amber — tap to show in full above`;
+                    hoverTitle = `${Amber.money(Math.abs(diff))} more than Amber${provNote} — tap to show in full above`;
                 } else {
-                    hoverTitle = 'About the same as Amber — tap to show in full above';
+                    hoverTitle = `About the same as Amber${provNote} — tap to show in full above`;
                 }
             }
             const label = row.isAmber ? 'Amber' : Amber.planListLabel(row.name, app.currentSiteNetwork());
@@ -153,11 +155,12 @@
                 planTotalsOptions(planConfig, payload.numDays, payload.startDateStr, payload.endDateStr)
             );
             const difference = amberTotal - result.otherTotal;
-            let savingsText = ' (~ no difference)';
+            const provSuffix = payload.missingDays ? ', provisional' : '';
+            let savingsText = payload.missingDays ? ' (~ no difference, provisional)' : ' (~ no difference)';
             if (Math.abs(difference) >= 0.01) {
                 savingsText = difference > 0
-                    ? ` (${Amber.money(difference)} cheaper)`
-                    : ` (${Amber.money(Math.abs(difference))} more)`;
+                    ? ` (${Amber.money(difference)} cheaper${provSuffix})`
+                    : ` (${Amber.money(Math.abs(difference))} more${provSuffix})`;
             }
             option.textContent = Amber.planListLabel(option.value, app.currentSiteNetwork()) + savingsText;
         }
@@ -409,7 +412,7 @@
             const safeMaxTime = Amber.escapeHTML(maxDemandDateTime);
             tableHTML += line({
                 row: 'font-semibold border-t', tone: 'text-gray-900',
-                what: '<span id="amber-demand-tooltip-trigger" class="border-b border-dotted border-gray-500">Amber demand charge</span><span data-help="rowDemand" data-help-label="Amber demand charge"></span>',
+                what: '<span id="amber-demand-tooltip-trigger" tabindex="0" class="border-b border-dotted border-gray-500">Amber demand charge</span><span data-help="rowDemand" data-help-label="Amber demand charge"></span>',
                 kwh: `<div class="text-xs font-normal text-gray-500">Busiest: ${maxDemandKw} kW</div>
                     <div class="text-xs text-blue-600 font-normal">on ${safeMaxTime}</div>
                     <div class="font-normal text-gray-500">${demandMonthsHtml(demandTariffInfo.months) || `<div class="text-xs">× ${demandTariffInfo.demandDays} days</div>`}</div>`,
@@ -453,6 +456,9 @@
         state.lastResultDataPayload.planName = planName;
         state.lastResultDataPayload.importKwh = totalImportKwh;
         state.lastResultDataPayload.exportKwh = totalExportKwh;
+        state.lastResultDataPayload.missingDays = missingDays;
+        state.lastResultDataPayload.dataDays = daysWithReadings.size;
+        state.lastResultDataPayload.gstInclusive = app.gstInclusive();
 
         tableHTML += line({
             row: 'font-semibold border-t', tone: 'text-gray-900',
@@ -490,10 +496,11 @@
         if (projectedMonthlyCostData) {
             const trigger = $('amber-demand-tooltip-trigger');
             if (trigger) {
-                trigger.addEventListener('mouseenter', (e) => {
-                    Amber.showAmberDemandTooltip(e.currentTarget, projectedMonthlyCostData.cost, projectedMonthlyCostData.month);
-                });
+                const showTip = (e) => Amber.showAmberDemandTooltip(e.currentTarget, projectedMonthlyCostData.cost, projectedMonthlyCostData.month);
+                trigger.addEventListener('mouseenter', showTip);
                 trigger.addEventListener('mouseleave', Amber.hideTooltip);
+                trigger.addEventListener('focus', showTip);
+                trigger.addEventListener('blur', Amber.hideTooltip);
             }
         }
 
@@ -524,6 +531,23 @@
                 : `${dayWord} in these dates still ${estimatedDays === 1 ? 'has' : 'have'} estimated meter readings, so the figures may change a little. This is normal for the last few days.`;
         } else {
             qualityBanner.classList.add('hidden');
+        }
+
+        const whatIfBanner = $('whatIfBanner');
+        if (whatIfBanner) {
+            const wi = app.readWhatIfOpts();
+            const parts = [];
+            if (wi.evKm > 0) parts.push(`${Math.round(wi.evKm).toLocaleString('en-AU')} km/yr EV charging`);
+            if (wi.hotWater === 'heatpump') parts.push('heat-pump hot water');
+            if (parts.length) {
+                whatIfBanner.innerHTML = `What-if active: totals on Compare, Month by month, Free? and Usage include ${Amber.escapeHTML(parts.join(' and '))} on top of your meter readings. <button type="button" id="resetWhatIfBtn" class="ml-2 font-medium text-indigo-700 underline hover:text-indigo-900">Reset what-if</button>`;
+                whatIfBanner.classList.remove('hidden');
+                const resetBtn = $('resetWhatIfBtn');
+                if (resetBtn) resetBtn.addEventListener('click', app.resetWhatIf);
+            } else {
+                whatIfBanner.classList.add('hidden');
+                whatIfBanner.innerHTML = '';
+            }
         }
 
         $('downloadCsvButton').disabled = false;
@@ -742,7 +766,10 @@
         if (Amber.hideTooltip) Amber.hideTooltip();
         app.cancelBatteryShift();
         ['resultsSection', 'calendarSection', 'averageGraphContainer', 'dailyGraphSection', 'allPlansSection',
-            'monthlySection', 'batteryShiftSection', 'freePowerEmpty', 'moreStatsSection'].forEach((id) => $(id).classList.add('hidden'));
+            'monthlySection', 'batteryShiftSection', 'freePowerEmpty', 'moreStatsSection', 'whatIfBanner'].forEach((id) => {
+            const el = $(id);
+            if (el) el.classList.add('hidden');
+        });
         $('downloadCsvButton').disabled = true;
         $('resetAverageZoomBtn').classList.add('hidden');
         $('results-table-container').innerHTML = '';

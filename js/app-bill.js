@@ -171,7 +171,9 @@
         let finalSite = initialSite;
         try {
             if (!state.sites.some((site) => !site.local) || state.sitesApiKey !== apiKey) {
-                app.populateSites(await Amber.fetchSites(apiKey));
+                const fetchedSites = await Amber.fetchSites(apiKey);
+                if (run !== billLoadRun || $('apiKey').value.trim() !== apiKey) return;
+                app.populateSites(fetchedSites);
                 state.sitesApiKey = apiKey;
             }
             if (run !== billLoadRun) return;

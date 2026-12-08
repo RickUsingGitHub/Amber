@@ -55,8 +55,9 @@ test('a household not on Amber: NEM12 import estimates Amber and compares, with 
     await page.waitForSelector('#resultsSection:not(.hidden)');
     await expect(page.locator('#estimateBanner')).not.toHaveClass(/hidden/);
 
-    // Removing it leaves no sites.
+    // Removing it asks for confirmation and leaves no sites.
     await page.click('#tab-setup');
+    page.once('dialog', (dialog) => dialog.accept());
     await page.click('[data-local-remove="nem12-4102123456"]');
     await expect(page.locator('#localSitesList')).toHaveText('');
     await expect(page.locator('#siteSelectorRow')).toHaveClass(/hidden/);

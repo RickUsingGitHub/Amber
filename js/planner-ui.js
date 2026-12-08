@@ -39,7 +39,17 @@
         'planBatteryMax', 'planOrientation', 'planTilt', 'planShading', 'planEvKm', 'planEvCharge', 'planHotWater', 'planPeople',
         'planHotWaterRun', 'planSwitchOff', 'planForesight', 'planGasHeatingMJ', 'planGasCooking', 'planGasAllGone', 'planGasCents', 'planGasSupply', 'planRankBy']).concat(COSTS.map((c) => c.id));
 
-    const ui = { site: null, year: null, busy: false, results: null, selected: null, matrixMode: 'best', chart: null, built: false, excluded: { companies: new Set(), plans: new Set() }, groups: null };
+    const ui = { site: null, year: null, busy: false, results: null, selected: null, matrixMode: 'best', chart: null, built: false, showSeq: 0, excluded: { companies: new Set(), plans: new Set() }, groups: null };
+
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+    function clearResults() {
+        ui.results = null;
+        ui.selected = null;
+        if (ui.chart) { ui.chart.destroy(); ui.chart = null; }
+        const resEl = $('planResults');
+        if (resEl) resEl.classList.add('hidden');
+    }
 
     const $ = (id) => document.getElementById(id);
     const app = () => Amber.appApi;
@@ -225,13 +235,18 @@
         for (let i = 0; i < year.n; i++) if (!Number.isFinite(year.amberExp[i])) gaps += 1;
         if (gaps) {
             if (net) {
+                const general = (site.channels || []).find((c) => c.type === 'general');
+                const tariffCode = (site.estimate && site.estimate.tariffCode) || (general && general.tariff) || net.defaultTariff || '';
+                const tariffSpec = tariffCode && net.tariffs ? net.tariffs[tariffCode] : null;
                 const feedIn = (site.channels || []).find((c) => c.type === 'feedIn');
                 const exportCode = (site.estimate && site.estimate.exportCode)
                     || (feedIn && net.exportTariffs && net.exportTariffs[feedIn.tariff] ? feedIn.tariff : '')
                     || net.defaultExport || '';
+                const exportSpec = (exportCode && net.exportTariffs && net.exportTariffs[exportCode])
+                    || (tariffSpec && tariffSpec.export) || null;
                 let prices;
                 try { prices = await Amber.loadRegionPrices(net.region, Amber.priceMonthsFor(year.first, year.last)); } catch (e) { prices = null; }
-                Amber.fillPlannerExportPrices(year, { net, exportCode, prices });
+                Amber.fillPlannerExportPrices(year, { net, exportCode, exportSpec, prices });
             } else {
                 for (let i = 0; i < year.n; i++) if (!Number.isFinite(year.amberExp[i])) year.amberExp[i] = 0;
                 year.exportUnpriced = gaps;
@@ -315,25 +330,33 @@
         if (!app()) return;
         buildStatic();
         if (ui.busy) return;
+        const seq = ++ui.showSeq;
         const site = app().selectedSite();
         if (!site) {
+            ui.site = null;
             ui.year = null;
+            clearResults();
             $('planInputs').classList.add('hidden');
             status('No meter readings yet. <button type="button" class="text-indigo-600 underline" data-plan-go="setup">Connect your Amber account or import a NEM12 file</button> first.');
             return;
         }
+        if (ui.site && ui.site.id !== site.id) clearResults();
         status('Loading your meter readings…');
         let year;
         try {
             year = await loadYear(site);
         } catch (err) {
+            if (seq !== ui.showSeq) return;
             console.error(err);
+            clearResults();
             status('Couldn\'t read the meter readings saved in this browser.');
             return;
         }
+        if (seq !== ui.showSeq) return;
         ui.site = site;
         ui.year = year;
         if (!year.ok) {
+            clearResults();
             $('planInputs').classList.add('hidden');
             const have = year.have || 0;
             status(`The planner needs 12 months of meter readings and has ${have} of the last 365 days for ${esc(siteLabel(site))}. `
@@ -390,10 +413,16 @@
 
     function readFinance() {
         const f = Object.assign({}, Amber.PLANNER_FINANCE_DEFAULTS);
-        COSTS.forEach((c) => { if (c.key in f) f[c.key] = num(c.id); });
-        f.years = Math.max(1, Math.round(f.years));
-        f.batteryLife = Math.max(1, Math.round(f.batteryLife));
-        f.inverterLife = Math.max(1, Math.round(f.inverterLife));
+        COSTS.forEach((c) => { if (c.key in f) f[c.key] = Math.max(0, num(c.id)); });
+        f.years = clamp(Math.round(f.years), 1, 50);
+        f.batteryLife = clamp(Math.round(f.batteryLife), 1, 50);
+        f.inverterLife = clamp(Math.round(f.inverterLife), 1, 50);
+        f.solarDegradation = clamp(f.solarDegradation, 0, 50);
+        f.batteryFade = clamp(f.batteryFade, 0, 50);
+        f.rebateStepDown = clamp(f.rebateStepDown, 0, 100);
+        f.hardwareDecline = clamp(f.hardwareDecline, 0, 50);
+        f.escalation = clamp(f.escalation, 0, 50);
+        f.discount = clamp(f.discount, 0, 50);
         return f;
     }
 
@@ -423,6 +452,8 @@
         } finally {
             ui.busy = false;
             $('planRun').disabled = false;
+            const cur = app().selectedSite();
+            if (!cur || !ui.site || cur.id !== ui.site.id) show();
         }
     }
 
@@ -442,21 +473,39 @@
         const batteryMode = $('planBatteryMode').value;
 
         progress('Working out the changes you\'re planning…', 0);
+        const rawPeople = num('planPeople');
         const loads = Amber.plannerExtraLoads(year, {
-            ev: { kmPerYear: num('planEvKm'), chargeAt: $('planEvCharge').value },
-            hotWater: $('planHotWater').value ? { from: $('planHotWater').value, people: num('planPeople') || 3, runAt: $('planHotWaterRun').value } : null,
-            gas: { heatingMJ: num('planGasHeatingMJ'), cooking: $('planGasCooking').checked, allGone: $('planGasAllGone').checked, centsPerMJ: num('planGasCents'), supplyCentsPerDay: num('planGasSupply') }
+            ev: { kmPerYear: Math.max(0, num('planEvKm')), chargeAt: $('planEvCharge').value },
+            hotWater: $('planHotWater').value ? { from: $('planHotWater').value, people: clamp(rawPeople || 3, 1, 20), runAt: $('planHotWaterRun').value } : null,
+            gas: {
+                heatingMJ: Math.max(0, num('planGasHeatingMJ')),
+                cooking: $('planGasCooking').checked,
+                allGone: $('planGasAllGone').checked,
+                centsPerMJ: Math.max(0, num('planGasCents')),
+                supplyCentsPerDay: Math.max(0, num('planGasSupply'))
+            }
         }, timeZone);
 
-        const existing = { solarKw: num('planExistingSolarKw'), facing: $('planExistingFacing').value, kwh: num('planExistingBatteryKwh'), kw: num('planExistingBatteryKw') || 5 };
+        const existing = {
+            solarKw: Math.max(0, num('planExistingSolarKw')),
+            facing: $('planExistingFacing').value,
+            kwh: Math.max(0, num('planExistingBatteryKwh')),
+            kw: Math.max(0.1, num('planExistingBatteryKw') || 5)
+        };
+        const tilt = clamp(num('planTilt'), 0, 90);
+        const shading = clamp(num('planShading'), 0, 80);
+        const exportLimit = Math.max(0, num('planExportLimit'));
+        const rtePct = clamp(num('planRte') || 90, 50, 100);
+        const kwPerKwh = clamp(num('planKwPerKwh') || 0.4, 0.1, 2);
         let solarPerKw = null;
         let weather = null;
         if (solarMode !== 'none' || existing.kwh > 0) {
             progress('Working out what panels would make on your roof…', 0.02);
             weather = await Amber.loadSolarWeather($('planLocation').value);
+            if (!app().selectedSite() || app().selectedSite().id !== site.id) { progress('', null); return; }
         }
         if (solarMode !== 'none') {
-            const perKw = Amber.solarSlotsPerKw(year, weather, { tilt: num('planTilt'), orientation: $('planOrientation').value, shadingPct: num('planShading') });
+            const perKw = Amber.solarSlotsPerKw(year, weather, { tilt, orientation: $('planOrientation').value, shadingPct: shading });
             solarPerKw = Amber.clipToInverter(perKw, 1 / INVERTER_RATIO);
         }
         // A battery the home already has: take it out of the readings, then run it afresh on every plan.
@@ -464,11 +513,11 @@
         let unwound = null;
         if (existing.kwh > 0) {
             progress('Working out what your battery does now…', 0.03);
-            const pv = existing.solarKw > 0 ? Amber.solarSlotsPerKw(year, weather, { tilt: num('planTilt'), orientation: existing.facing }).map((x) => x * existing.solarKw) : null;
+            const pv = existing.solarKw > 0 ? Amber.solarSlotsPerKw(year, weather, { tilt, orientation: existing.facing }).map((x) => x * existing.solarKw) : null;
             const rp = readingsPlan && readingsPlan !== 'Amber' ? plans.find((p) => p.name === readingsPlan) : null;
             const rpCard = rp && rp.config ? Amber.planRateCard(year, rp.config, state) : null;
             unwound = Amber.plannerUnwindBattery(year, {
-                kwh: existing.kwh, kw: existing.kw, rte: (num('planRte') || 90) / 100, solarKw: existing.solarKw, pv,
+                kwh: existing.kwh, kw: existing.kw, rte: rtePct / 100, solarKw: existing.solarKw, pv,
                 cosZ: Amber.solarCosZenithSlots(year, weather.lat, weather.lon),
                 buyPrices: rpCard ? rpCard.imp : null, sellPrices: rpCard ? rpCard.exp : null,
                 timeZone
@@ -489,15 +538,15 @@
         const town = Amber.SOLAR_LOCATIONS.find((l) => l.id === $('planLocation').value);
         const setup = {
             town: town ? town.name : 'your area', facing: (Amber.SOLAR_ORIENTATIONS[$('planOrientation').value] || { label: 'North' }).label,
-            tilt: num('planTilt'), shading: num('planShading'), exportLimit: num('planExportLimit')
+            tilt, shading, exportLimit
         };
         const foresight = ($('planForesight') && $('planForesight').value) || 'realistic';
         const t0 = Date.now();
         const res = await Amber.plannerSearchAsync({
             year: searchYear, plans, state, amberModel, solarPerKw, solarSizes, batterySizes,
             existing: existing.kwh > 0 ? { kwh: existing.kwh, kw: existing.kw } : null,
-            battery: { kwPerKwh: num('planKwPerKwh') || 0.4, rte: (num('planRte') || 90) / 100, foresight },
-            exportLimitKw: num('planExportLimit'), extra: loads.extra, clScale: loads.clScale,
+            battery: { kwPerKwh, rte: rtePct / 100, foresight },
+            exportLimitKw: exportLimit, extra: loads.extra, clScale: loads.clScale,
             keepPlans: 6, mustPlans: compareWith ? [compareWith] : [], allowPlans: allow, alsoPlans: compareWith ? [compareWith] : [],
             switchOffNegative: $('planSwitchOff').checked, foresight
         }, (p) => {
@@ -506,6 +555,7 @@
             const at = p.phase === 'existing' ? 0.04 + 0.11 * p.done / p.total : p.phase === 'probe' ? 0.15 + 0.1 * p.done / p.total : 0.25 + 0.75 * p.done / p.total;
             progress(text, at);
         });
+        if (!app().selectedSite() || app().selectedSite().id !== site.id) { progress('', null); return; }
         ui.results = analyse(res, { f, compareWith, allow: new Set(allow), solarMode, batteryMode, solarSizes, fixedBattery, loads, weather, plans, existing, unwound, setup, switchOff: $('planSwitchOff').checked, foresight, seconds: (Date.now() - t0) / 1000 });
         ui.results.readingsPlan = readingsPlan || ui.results.free.plan;
         ui.results.check = unwound ? Amber.plannerExistingCheck(res.prep, ui.results.readingsPlan, year) : null;
@@ -816,13 +866,15 @@
         if (copyBtn) {
             copyBtn.addEventListener('click', async () => {
                 const summaryText = `Amber Solar+? Summary: Best option is ${describe(best)} on ${label(best.plan)} — next year's bill ${dollars(best.bill)} (${dollars(Math.abs(best.saving))}/yr ${best.saving >= 0 ? 'saving' : 'more'})${hardware ? `, upfront ${dollars(fin.capex.total)} after rebates, ${paybackText(fin)}, NPV ${dollars(fin.npv)}` : ''}.`;
+                let copied = false;
                 if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
                     try {
                         await navigator.clipboard.writeText(summaryText);
-                        copyBtn.textContent = 'Copied!';
-                        setTimeout(() => { copyBtn.textContent = 'Copy summary'; }, 2000);
-                    } catch { /* ignore */ }
+                        copied = true;
+                    } catch { /* fallback below */ }
                 }
+                copyBtn.textContent = copied ? 'Copied!' : 'Copy failed';
+                setTimeout(() => { copyBtn.textContent = 'Copy summary'; }, 2000);
             });
         }
     }
@@ -872,7 +924,7 @@
             const fin = x.fin;
             const selected = ui.selected ? (ui.selected === x) : i === 0;
             const pb = !fin ? '—' : fin.capex.total <= 0 ? '—' : `${fin.payback == null ? 'never' : `${fin.payback.toFixed(1)} yrs`}${dipped(fin) ? '*' : ''}`;
-            return `<tr class="cursor-pointer hover:bg-gray-50 ${selected ? 'bg-indigo-50 font-semibold' : ''}" data-plan-option="${i}" tabindex="0" role="button">`
+            return `<tr class="cursor-pointer hover:bg-gray-50 ${selected ? 'bg-indigo-50 font-semibold' : ''}" data-plan-option="${i}" tabindex="0" role="button" aria-pressed="${selected}">`
                 + td(esc(system(x)), 'text-left whitespace-nowrap')
                 + td(`${esc(shortLabel(x.plan))}${note ? ` <span class="text-xs font-normal text-gray-500">(${note})</span>` : ''}`, 'text-left')
                 + td(fin ? dollars(fin.capex.total) : '$0')
@@ -890,15 +942,20 @@
         if (top.some((x) => x.fin && dipped(x.fin))) html += '<p class="text-xs text-gray-500 mt-2">* Back to $0 sooner, then behind again for a while when the battery is replaced: "Pays back" is when it\'s ahead for good.</p>';
         html += `<p class="text-xs text-gray-500 mt-2">${r.options.length.toLocaleString('en-AU')} options compared${r.res.searchedPlans.length ? `; batteries tried on ${r.res.searchedPlans.length} plan${r.res.searchedPlans.length === 1 ? '' : 's'}` : ''}. Tap a row for its year month by month.</p>`;
         $('planOptionsTable').innerHTML = html;
-        const pick = (tr) => {
-            const i = parseInt(tr.getAttribute('data-plan-option'), 10);
+        const pick = (tr, refocus) => {
+            const optAttr = tr.getAttribute('data-plan-option');
+            const i = parseInt(optAttr, 10);
             ui.selected = i >= 0 ? top[i] : (i === -1 ? r.compare : r.free);
             renderOptions();
             renderDetail();
+            if (refocus) {
+                const next = $('planOptionsTable').querySelector(`[data-plan-option="${optAttr}"]`);
+                if (next) next.focus();
+            }
         };
         $('planOptionsTable').querySelectorAll('[data-plan-option]').forEach((tr) => {
-            tr.addEventListener('click', () => pick(tr));
-            tr.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(tr); } });
+            tr.addEventListener('click', () => pick(tr, false));
+            tr.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(tr, true); } });
         });
         renderMatrix(list);
     }
@@ -950,11 +1007,11 @@
             + `<h4 class="text-sm font-semibold text-gray-800" data-help="planMatrix" data-help-label="2D sizing grid">${heading}</h4>${toggle}</div>`
             + `<p class="text-xs text-gray-600 mb-2">${subtitle}</p>`
             + `<div data-scroll-box class="group overflow-x-auto"><table class="min-w-full divide-y divide-gray-200 text-xs border border-gray-200"><thead class="bg-gray-50"><tr>`
-            + `<th class="px-2 py-1.5 text-left font-medium text-gray-500">Solar \\ Battery</th>`
-            + bSizes.map((b) => `<th class="px-2 py-1.5 text-right font-medium text-gray-500 whitespace-nowrap">${b > 0 ? esc(kwh(b)) : 'No battery'}</th>`).join('')
+            + `<th scope="col" class="px-2 py-1.5 text-left font-medium text-gray-500">Solar \\ Battery</th>`
+            + bSizes.map((b) => `<th scope="col" class="px-2 py-1.5 text-right font-medium text-gray-500 whitespace-nowrap">${b > 0 ? esc(kwh(b)) : 'No battery'}</th>`).join('')
             + '</tr></thead><tbody class="divide-y divide-gray-200">';
         sSizes.forEach((s) => {
-            html += `<tr><th class="px-2 py-1.5 text-left font-medium text-gray-700 bg-gray-50 whitespace-nowrap">${s > 0 ? esc(kw(s)) : 'No panels'}</th>`;
+            html += `<tr><th scope="row" class="px-2 py-1.5 text-left font-medium text-gray-700 bg-gray-50 whitespace-nowrap">${s > 0 ? esc(kw(s)) : 'No panels'}</th>`;
             bSizes.forEach((b) => {
                 const cell = at(s, b);
                 if (!cell || !cell.fin) {
@@ -975,7 +1032,7 @@
                 const planTag = showBest
                     ? `<div class="text-[10px] text-gray-500 truncate max-w-[6.5rem] ml-auto" title="${esc(label(cell.plan))}">${esc(shortLabel(cell.plan))}</div>`
                     : '';
-                html += `<td class="px-2 py-1.5 text-right whitespace-nowrap cursor-pointer ${bg}" data-matrix-s="${s}" data-matrix-b="${b}" title="${esc(label(cell.plan))}" tabindex="0" role="button">`
+                html += `<td class="px-2 py-1.5 text-right whitespace-nowrap cursor-pointer ${bg}" data-matrix-s="${s}" data-matrix-b="${b}" title="${esc(label(cell.plan))}" tabindex="0" role="button" aria-pressed="${isSelected}">`
                     + `<div class="${npv >= 0 ? 'text-gray-900' : 'text-red-700'}">${dollars(npv)}</div>`
                     + `<div class="text-[10px] text-gray-500">${pb}</div>${planTag}</td>`;
             });
@@ -989,18 +1046,24 @@
                 renderMatrix(list);
             });
         });
-        const pickCell = (el) => {
-            const s = parseFloat(el.getAttribute('data-matrix-s'));
-            const b = parseFloat(el.getAttribute('data-matrix-b'));
+        const pickCell = (el, refocus) => {
+            const sAttr = el.getAttribute('data-matrix-s');
+            const bAttr = el.getAttribute('data-matrix-b');
+            const s = parseFloat(sAttr);
+            const b = parseFloat(bAttr);
             const found = at(s, b);
             if (!found) return;
             ui.selected = found;
             renderOptions();
             renderDetail();
+            if (refocus) {
+                const next = box.querySelector(`[data-matrix-s="${sAttr}"][data-matrix-b="${bAttr}"]`);
+                if (next) next.focus();
+            }
         };
         box.querySelectorAll('[data-matrix-s]').forEach((tdEl) => {
-            tdEl.addEventListener('click', () => pickCell(tdEl));
-            tdEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickCell(tdEl); } });
+            tdEl.addEventListener('click', () => pickCell(tdEl, false));
+            tdEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickCell(tdEl, true); } });
         });
     }
 
@@ -1205,7 +1268,7 @@
         const bands = bandPrices(x.plan);
         const anyNeg = bands.some((b) => b.neg > 0);
         html += `<h4 class="text-sm font-semibold text-gray-800 mt-5 mb-1">${esc(label(x.plan))}: prices through the day</h4>`
-            + `<p class="text-xs text-gray-600 mb-2">The plain average of every half hour in the year, per kWh${plan.amber ? ', from Amber\'s prices over your readings\' year' : `, at the plan's rates as at ${fmtDate(Amber.templateAsAt(plan.config))}`}. The averages above are weighted by when you actually buy and send out power. Times are the electricity market's clock (Brisbane time), so in daylight saving they're about an hour behind the clock on the wall.</p>`
+            + `<p class="text-xs text-gray-600 mb-2">The plain average of every half hour in the year, per kWh${plan.amber ? ', from Amber\'s prices over your readings\' year' : `, at the plan's rates as at ${esc(fmtDate(Amber.templateAsAt(plan.config)))}`}. The averages above are weighted by when you actually buy and send out power. Times are the electricity market's clock (Brisbane time), so in daylight saving they're about an hour behind the clock on the wall.</p>`
             + `<table class="min-w-full divide-y divide-gray-200 text-sm" data-numbers="bands"><thead class="bg-gray-50"><tr>${th('Time of day')}${th('Buy (c/kWh)', 1)}${th('Feed-in (c/kWh)', 1)}${anyNeg ? th('Feed-in below zero', 1) : ''}</tr></thead><tbody class="divide-y divide-gray-200">`
             + bands.map((b, i) => `<tr${i === bands.length - 1 ? ' class="bg-gray-50 font-semibold"' : ''}><td class="px-2 py-2">${b.name}</td>${cell(cents(b.buy))}${cell(cents(b.sell))}${anyNeg ? cell(`${Math.round(b.neg * 100)}%`) : ''}</tr>`).join('')
             + '</tbody></table>';
@@ -1324,10 +1387,10 @@
         let repl = replParts.length ? ` ${replParts[0].charAt(0).toUpperCase()}${replParts[0].slice(1)}${replParts.length > 1 ? `, ${replParts[1]}` : ''}: the dip${replParts.length > 1 ? 's' : ''}.` : '';
         const fin = x.fin;
         if (fin.residual && fin.residual.total > 0) {
-            if (fin.batteryBought) {
+            if (fin.batteryBought && fin.residual.battery > 0) {
                 const left = r.f.batteryLife - (r.f.years - fin.batteryBought.year + 1);
-                repl += ` When the ${r.f.years} years are up, the replacement battery still has ${left} of its ${r.f.batteryLife} years to go, worth about ${dollars(fin.residual.total)} then${fin.inverterBought ? ' (with the inverter\'s)' : ''}. That isn't on the chart, which is cash only, but it counts toward the worth in today's money.`;
-            } else if (fin.inverterBought) {
+                repl += ` When the ${r.f.years} years are up, the replacement battery still has ${left} of its ${r.f.batteryLife} years to go, worth about ${dollars(fin.residual.total)} then${fin.inverterBought && fin.residual.inverter > 0 ? ' (with the inverter\'s)' : ''}. That isn't on the chart, which is cash only, but it counts toward the worth in today's money.`;
+            } else if (fin.inverterBought && fin.residual.inverter > 0) {
                 const left = r.f.inverterLife - (r.f.years - fin.inverterBought.year + 1);
                 repl += ` When the ${r.f.years} years are up, the replacement inverter still has ${left} of its ${r.f.inverterLife} years to go, worth about ${dollars(fin.residual.total)} then. That isn't on the chart, which is cash only, but it counts toward the worth in today's money.`;
             }

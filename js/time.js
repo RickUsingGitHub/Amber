@@ -39,15 +39,15 @@
     };
 
     Amber.inclusiveDayCount = function (startStr, endStr) {
-        const start = new Date(startStr + 'T00:00:00');
-        const end = new Date(endStr + 'T00:00:00');
+        const start = Date.parse(`${startStr}T00:00:00Z`);
+        const end = Date.parse(`${endStr}T00:00:00Z`);
         return Math.round((end - start) / (1000 * 60 * 60 * 24)) + 1;
     };
 
     Amber.addDays = function (dateStr, days) {
-        const d = new Date(dateStr + 'T00:00:00');
-        d.setDate(d.getDate() + days);
-        return Amber.formatForInput(d);
+        const d = new Date(Date.parse(`${dateStr}T00:00:00Z`));
+        d.setUTCDate(d.getUTCDate() + days);
+        return d.toISOString().substring(0, 10);
     };
 
     /**
@@ -63,7 +63,7 @@
         for (;;) {
             const key = `${y}-${pad(m)}`;
             const first = `${key}-01`;
-            const last = `${key}-${pad(new Date(y, m, 0).getDate())}`;
+            const last = `${key}-${pad(new Date(Date.UTC(y, m, 0)).getUTCDate())}`;
             const start = from > first ? from : first;
             const end = to < last ? to : last;
             out.push({ key, from: start, to: end, days: Amber.inclusiveDayCount(start, end) });
