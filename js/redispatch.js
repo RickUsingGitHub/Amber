@@ -152,42 +152,72 @@
      * (free-window import), slots with no opposing solar export are filled first, and any remaining
      * import in a solar-export slot absorbs that export first so a slot never both imports and exports.
      */
-    function spreadCapped(items, kwh, limitKw, feedInByTime) {
+    function feedInKwh(feedInByTime, nemTime) {
+        const list = feedInByTime && feedInByTime[nemTime];
+        if (!list) return 0;
+        let total = 0;
+        for (let i = 0; i < list.length; i++) total += list[i].kwh;
+        return total;
+    }
+
+    function absorbFeedIn(feedInByTime, nemTime, amount) {
+        const list = feedInByTime && feedInByTime[nemTime];
+        if (!list || amount <= 0) return 0;
+        let left = amount;
+        for (let i = 0; i < list.length && left > 1e-12; i++) {
+            const take = Math.min(list[i].kwh, left);
+            list[i].kwh -= take;
+            left -= take;
+        }
+        return amount - left;
+    }
+
+    function spreadCapped(items, kwh, limitKw, feedInByTime, maxGridKwh) {
         if (!items.length || kwh <= 0) return;
         let left = kwh;
-        const capOf = (item) => {
-            const slotCap = limitKw > 0 ? limitKw * ((parseFloat(item.duration) || 30) / 60) : Infinity;
-            const exp = feedInByTime && feedInByTime[item.nemTime];
-            return slotCap + (exp ? exp.kwh : 0);
+        let gridLeft = maxGridKwh != null ? Math.max(0, maxGridKwh) : Infinity;
+        const slotItem = (entry) => (entry.primary ? entry.primary : entry);
+        const slotExisting = (entry) => (entry.items ? entry.items.reduce((s, it) => s + it.kwh, 0) : entry.kwh);
+        const gridCapOf = (entry) => {
+            const item = slotItem(entry);
+            return limitKw != null && limitKw >= 0 ? limitKw * ((parseFloat(item.duration) || 30) / 60) : Infinity;
         };
-        const addToSlot = (item, delta) => {
-            let rem = delta;
-            const exp = feedInByTime && feedInByTime[item.nemTime];
-            if (exp && exp.kwh > 0) {
-                const absorb = Math.min(exp.kwh, rem);
-                exp.kwh -= absorb;
-                rem -= absorb;
-            }
-            item.kwh += rem;
+        const slotRoom = (entry, mode) => {
+            const item = slotItem(entry);
+            if (mode === 'solar') return feedInKwh(feedInByTime, item.nemTime);
+            return Math.max(0, gridCapOf(entry) - slotExisting(entry));
+        };
+        const addToSlot = (entry, delta, mode) => {
+            const item = slotItem(entry);
+            if (mode === 'solar') return absorbFeedIn(feedInByTime, item.nemTime, delta);
+            const addGrid = Math.min(delta, gridLeft);
+            item.kwh += addGrid;
+            gridLeft -= addGrid;
+            return addGrid;
         };
         const passes = feedInByTime
-            ? [items.filter((it) => !(feedInByTime[it.nemTime] && feedInByTime[it.nemTime].kwh > 1e-9)), items]
-            : [items];
+            ? [
+                { list: items.filter((it) => feedInKwh(feedInByTime, slotItem(it).nemTime) <= 1e-9), mode: 'grid' },
+                { list: items.filter((it) => feedInKwh(feedInByTime, slotItem(it).nemTime) > 1e-9), mode: 'solar' },
+                { list: items, mode: 'grid' }
+            ]
+            : [{ list: items, mode: 'grid' }];
         for (let p = 0; p < passes.length && left > 1e-12; p++) {
-            const list = passes[p];
+            const { list, mode } = passes[p];
             if (!list.length) continue;
             for (let iter = 0; iter < 12 && left > 1e-12; iter++) {
-                const rooms = list.map((it) => Math.max(0, capOf(it) - it.kwh));
+                const cap = mode === 'grid' ? Math.min(left, gridLeft) : left;
+                if (cap <= 1e-12) break;
+                const rooms = list.map((it) => slotRoom(it, mode));
                 let active = 0;
                 for (let i = 0; i < rooms.length; i++) if (rooms[i] > 1e-12) active++;
                 if (!active) break;
-                const share = left / active;
+                const share = cap / active;
                 let used = 0;
                 for (let i = 0; i < list.length; i++) {
                     if (rooms[i] <= 1e-12) continue;
-                    const add = Math.min(rooms[i], share);
-                    addToSlot(list[i], add);
-                    used += add;
+                    const want = Math.min(rooms[i], share);
+                    used += addToSlot(list[i], want, mode);
                 }
                 left -= used;
                 if (used <= 1e-12) break;
@@ -223,7 +253,7 @@
         const days = Object.create(null);
         const feedInByTime = Object.create(null);
         const day = (dateStr, parts) => days[dateStr] || (days[dateStr] = {
-            parts, free: [], loads: Object.create(null), premium: [], premiumBattery: [], battery: []
+            parts, free: [], freeByTime: Object.create(null), freeSlots: [], loads: Object.create(null), premium: [], premiumBattery: [], battery: []
         });
 
         Object.keys(channelTotals || {}).forEach((id) => {
@@ -235,13 +265,23 @@
                 const d = day(parts.dateStr, parts);
                 if (copy.type === 'general') {
                     const cls = Amber.getTouPeriod(parts, tou, fallback);
-                    if (cls.period === 'free') { d.free.push(item); return; }
+                    if (cls.period === 'free') {
+                        d.free.push(item);
+                        let slot = d.freeByTime[item.nemTime];
+                        if (!slot) {
+                            slot = { primary: item, items: [] };
+                            d.freeByTime[item.nemTime] = slot;
+                            d.freeSlots.push(slot);
+                        }
+                        slot.items.push(item);
+                        return;
+                    }
                     const key = String(cls.rate);
                     const bucket = d.loads[key] || (d.loads[key] = { rate: cls.rate, items: [], kwh: 0 });
                     bucket.items.push(item);
                     bucket.kwh += item.kwh;
                 } else {
-                    feedInByTime[item.nemTime] = item;
+                    (feedInByTime[item.nemTime] || (feedInByTime[item.nemTime] = [])).push(item);
                     const inBattWin = Amber.timeInWindow(parts, p.batteryExportStart, p.batteryExportEnd);
                     if (premiums.some((w) => Amber.windowMatches(w, parts))) {
                         d.premium.push(item);
@@ -259,14 +299,16 @@
         Object.keys(days).forEach((dateStr) => {
             const d = days[dateStr];
             summary.days += 1;
-            const solarInFree = d.free.reduce((s, it) => s + ((feedInByTime[it.nemTime] && feedInByTime[it.nemTime].kwh) || 0), 0);
-            const freeHeadroom = d.free.reduce((s, it) => {
-                const slotCap = windowKw * ((parseFloat(it.duration) || 30) / 60);
-                const exp = (feedInByTime[it.nemTime] && feedInByTime[it.nemTime].kwh) || 0;
-                return s + Math.max(0, slotCap - it.kwh) + exp;
+            const solarInFree = d.freeSlots.reduce((s, slot) => s + feedInKwh(feedInByTime, slot.primary.nemTime), 0);
+            const freeHeadroom = d.freeSlots.reduce((s, slot) => {
+                const slotCap = windowKw * ((parseFloat(slot.primary.duration) || 30) / 60);
+                const existing = slot.items.reduce((a, it) => a + it.kwh, 0);
+                const exp = feedInKwh(feedInByTime, slot.primary.nemTime);
+                return s + Math.max(0, slotCap - existing) + exp;
             }, 0);
-            const capRoom = freeCap === Infinity ? Infinity : Math.max(0, freeCap - sum(d.free)) + solarInFree;
-            let room = d.free.length ? Math.max(0, Math.min(capRoom, freeHeadroom)) : 0;
+            const gridCapRoom = freeCap === Infinity ? Infinity : Math.max(0, freeCap - sum(d.free));
+            const capRoom = gridCapRoom === Infinity ? Infinity : gridCapRoom + solarInFree;
+            let room = d.freeSlots.length ? Math.max(0, Math.min(capRoom, freeHeadroom)) : 0;
             // The battery holds what it can of the budget; the rest is load that moves itself.
             let budget = Math.min(budgetPerDay, batteryCap);
             let loadBudget = budgetPerDay - budget;
@@ -376,7 +418,7 @@
 
             // Write the day back onto the copied intervals.
             loads.forEach((b) => { if (b.kwh > 0) scaleItems(b.items, b.left / b.kwh); });
-            spreadCapped(d.free, windowImport, windowKw, feedInByTime);
+            spreadCapped(d.freeSlots, windowImport, windowKw, feedInByTime, gridCapRoom);
             summary.addedWindowImportKwh += windowImport;
             if (batteryKwh > 0) scaleItems(d.battery, batteryLeft / batteryKwh);
             if (premiumBattKwh > 0) scaleItems(d.premiumBattery, premiumBattLeft / premiumBattKwh);

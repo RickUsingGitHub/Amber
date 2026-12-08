@@ -152,6 +152,9 @@
         const lf = o.lossFactor || (net && net.lossFactor) || 1.05;
         const tz = (net && Amber.STATE_TIMEZONES[net.state]) || o.timeZone || 'Australia/Sydney';
         const parts = slotParts(year, { clock: 'local', timeZone: tz });
+        const hasDailyFree = !!(spec && spec.freeKwhPerDay > 0 && !spec.settledOnBill);
+        const chargeBand = hasDailyFree ? new Float64Array(year.n) : null;
+        let anyChargeBand = false;
         let unpriced = 0;
         for (let i = 0; i < year.n; i++) {
             if (Number.isFinite(year.amberExp[i])) continue;
@@ -168,8 +171,15 @@
                     if ((bands[b].windows || []).some((w) => Amber.windowMatches(w, parts[i]))) { band = bands[b].rate; break; }
                 }
             }
+            if (chargeBand && band > 0) {
+                chargeBand[i] = band;
+                anyChargeBand = true;
+            }
             year.amberExp[i] = -lf * rrp / 10 + band;
         }
+        if (o.exportCode && spec && spec.settledOnBill) year.exportTariffCode = o.exportCode;
+        if (anyChargeBand) year.dailyExportFree = { freeKwhPerDay: spec.freeKwhPerDay, band: chargeBand };
+        else delete year.dailyExportFree;
         year.exportUnpriced = unpriced;
         return unpriced;
     };
@@ -198,7 +208,10 @@
             const cl = parseFloat(plan.cl);
             card.clRate = Number.isFinite(cl) && cl > 0 ? cl : flat;
         } else {
-            card.clRate = parseFloat(plan.cl) || 0;
+            const cl = parseFloat(plan.cl);
+            card.clRate = Number.isFinite(cl) && cl > 0
+                ? cl
+                : (parseFloat(plan.tou && plan.tou.offpeak && plan.tou.offpeak.rate) || flat || 0);
             const free = plan.tou && plan.tou.free;
             const cap = free && (free.windows || []).length ? parseFloat(free.capKwh) : NaN;
             const capped = Number.isFinite(cap) && cap > 0;
@@ -250,11 +263,9 @@
         if (demand && demand.e && (demand.days || []).length) {
             card.demandRate = parseFloat(demand.r) || 0;
             card.demandSlot = new Uint8Array(n);
-            card.demandBlock = new Array(n);
             for (let i = 0; i < n; i++) {
                 if (demand.days.includes(parts[i].weekday) && Amber.timeInWindow(parts[i], demand.s, demand.f)) {
                     card.demandSlot[i] = 1;
-                    card.demandBlock[i] = Amber.thirtyMinBlockKey(parts[i]);
                 }
             }
             // Applicable days per NEM month, clipped to the year.
@@ -334,17 +345,11 @@
         let demand = 0;
         if (card.demandSlot) {
             monthsOf(year).filter((m) => m.endDay >= r.from && m.startDay <= r.to).forEach((m) => {
-                const blocks = Object.create(null);
-                let any = false;
+                let peak = 0;
                 for (let i = m.startDay * SLOTS; i < (m.endDay + 1) * SLOTS; i++) {
                     if (!card.demandSlot[i]) continue;
-                    any = true;
-                    const b = card.demandBlock[i];
-                    blocks[b] = (blocks[b] || 0) + imp[i];
+                    if (imp[i] > peak) peak = imp[i];
                 }
-                if (!any) return;
-                let peak = 0;
-                Object.keys(blocks).forEach((b) => { if (blocks[b] > peak) peak = blocks[b]; });
                 if (peak > 0) demand += peak * 2 * (card.demandRate / 100) * (card.demandDays[m.key] || 0);
             });
         }
@@ -362,8 +367,12 @@
      * Amber.resolveExportTariff finds it for the site's feed-in channel.
      */
     Amber.amberPlannerModel = function (year, site, rates) {
-        const feedIn = ((site && site.channels) || []).find((c) => c.type === 'feedIn') || { type: 'feedIn', tariff: '' };
-        const tariff = Amber.resolveExportTariff(site, feedIn);
+        const feedIn = ((site && site.channels) || []).find((c) => c.type === 'feedIn')
+            || { type: 'feedIn', tariff: (year && year.exportTariffCode) || '' };
+        let tariff = Amber.resolveExportTariff(site, feedIn);
+        if (!tariff && year && year.exportTariffCode && Amber.EXPORT_TARIFFS && Amber.EXPORT_TARIFFS[year.exportTariffCode]) {
+            tariff = Amber.EXPORT_TARIFFS[year.exportTariffCode];
+        }
         const model = { rates: rates || {}, tariff };
         if (tariff) {
             const parts = slotParts(year, { clock: tariff.clock || 'local', timeZone: tariff.timeZone || 'Australia/Sydney' });
@@ -408,6 +417,19 @@
                 feedIn -= midday * exRate / 100;
                 exportCharge += Math.max(0, midday - (t.belKwhPerDay || 0) * (to - from + 1)) * rate / 100;
             });
+        } else if (year.dailyExportFree) {
+            const df = year.dailyExportFree;
+            for (let d = r.from; d <= r.to; d++) {
+                let freeLeft = df.freeKwhPerDay;
+                for (let i = d * SLOTS; i < (d + 1) * SLOTS && freeLeft > 0; i++) {
+                    const bRate = df.band[i];
+                    if (bRate > 0 && exp[i] > 0) {
+                        const free = Math.min(freeLeft, exp[i]);
+                        freeLeft -= free;
+                        feedIn -= (free * bRate) / 100;
+                    }
+                }
+            }
         }
         // Demand: each month's demand-window peak, charged for every day of the month in the
         // period (as the bill does, and as Amber.calculateDemandTariff does for Compare).
@@ -990,11 +1012,13 @@
                 }
                 const gas = o.gas || {};
                 const mj = gas.hotWaterMJ != null ? gas.hotWaterMJ : people * 3.5 * 365 * 3.6 / 0.75;
-                gasSaving += mj * (gas.centsPerMJ || 4.5) / 100;
+                const gasRate = gas.centsPerMJ != null && Number.isFinite(gas.centsPerMJ) ? Math.max(0, gas.centsPerMJ) : 4.5;
+                gasSaving += mj * gasRate / 100;
             }
         }
 
         const gas = o.gas || {};
+        const gasRate = gas.centsPerMJ != null && Number.isFinite(gas.centsPerMJ) ? Math.max(0, gas.centsPerMJ) : 4.5;
         if (gas.heatingMJ > 0) {
             // Gas heater ~75 % efficient; reverse-cycle air conditioning COP ~4. Mornings and evenings.
             const total = gas.heatingMJ * 0.75 / 3.6 / 4;
@@ -1005,13 +1029,13 @@
                 if (!(day > 0)) continue;
                 kwh.heating += place(daySlots(d, 6, 9), day * 0.4, 0) + place(daySlots(d, 17, 23), day * 0.6, 0);
             }
-            gasSaving += gas.heatingMJ * (gas.centsPerMJ || 4.5) / 100;
+            gasSaving += gas.heatingMJ * gasRate / 100;
         }
         if (gas.cooking) {
             const mj = gas.cookingMJ || 1500;
             const daily = mj * 0.4 / 3.6 / 0.85 / 365; // gas hob ~40 %, induction ~85 %
             for (let d = 0; d < year.days; d++) kwh.cooking += place(daySlots(d, 17, 19), daily, 0);
-            gasSaving += mj * (gas.centsPerMJ || 4.5) / 100;
+            gasSaving += mj * gasRate / 100;
         }
         if (gas.allGone) gasSaving += (gas.supplyCentsPerDay != null ? gas.supplyCentsPerDay : 80) * 365 / 100;
         return { extra, clScale, kwh, gasSaving, evShortfall, hwSkippedNoCl };
@@ -1042,14 +1066,17 @@
             const exRate = t ? (t.chargeExGst != null ? t.chargeExGst : (t.chargeIncGst || 0) / 1.1) : 0;
             const chargeRate = t ? (t.chargeIncGst != null ? t.chargeIncGst : exRate * 1.1) : 0;
             const midday = t && model.midday ? model.midday : null;
+            const df = !t && year.dailyExportFree ? year.dailyExportFree : null;
             for (let i = 0; i < n; i++) {
                 p.buy[i] = year.amberImp[i];
                 // True underlying wholesale credit before the monthly BEL settlement (Ausgrid EA029
                 // embeds exRate in amberExp during midday, then refunds it on the bill up to BEL).
-                p.sell[i] = -year.amberExp[i] + (midday && midday[i] ? exRate : 0);
+                p.sell[i] = -year.amberExp[i] + (midday && midday[i] ? exRate : 0) + (df ? df.band[i] : 0);
             }
             if (midday && chargeRate > 0) {
                 p.exportTariff = { midday, belKwhPerDay: t.belKwhPerDay || 0, chargeRate };
+            } else if (df) {
+                p.dailyExportFree = df;
             }
             p.curtailNegative = true;
             p.wholesale = true;
@@ -1128,6 +1155,7 @@
         const sell = prices.sell;
         const shadow = prices.shadow;
         const expTariff = prices.exportTariff || null;
+        const dailyFree = !expTariff && prices.dailyExportFree ? prices.dailyExportFree : null;
         // Pure flat tariffs (constant buy/sell, no demand/caps/two-way export) are causally
         // optimal under greedy solar self-consumption — no price forecast error margin needed
         // (and dayFeedInScale must not falsely turn a flat plan into a time-varying one).
@@ -1135,7 +1163,7 @@
         if (prices.flatTariff != null) {
             isFlat = !!prices.flatTariff;
         } else {
-            isFlat = !prices.free && !prices.expWin && !expTariff;
+            isFlat = !prices.free && !prices.expWin && !expTariff && !dailyFree;
             if (isFlat && foresight === 'realistic') {
                 const unscaleSell = (idx) => (prices.dayFeedInScale && prices.dayMask && prices.dayMask[idx] && sell[idx] > 0
                     ? sell[idx] / prices.dayFeedInScale : sell[idx]);
@@ -1285,7 +1313,16 @@
             const winUsed = capWinUsed.slice();
             let dayPeak = floorPeak;
             let midExp = monthMiddayExp;
+            let dayFreeExp = 0;
             const dayStart = d * SLOTS;
+            let dayOverFreeExpected = false;
+            if (dailyFree) {
+                let dayFreeSolar = 0;
+                for (let i = dayStart; i < dayStart + SLOTS; i++) {
+                    if (dailyFree.band[i] > 0 && spare[i] > 0) dayFreeSolar += cap ? Math.min(spare[i], cap[i]) : spare[i];
+                }
+                dayOverFreeExpected = Math.max(0, dayFreeSolar - bCapAll / eta) > dailyFree.freeKwhPerDay + 1e-6;
+            }
             for (let i = dayStart; i < dayStart + SLOTS; i++) {
                 const slot = i - dayStart;
                 if (prices.day) {
@@ -1306,7 +1343,10 @@
                 const bAlt = hasFree ? prices.alt[i] + shadow[i] : bBase;
                 let w = -1;
                 const isMiddayTariff = !!(expTariff && expTariff.midday[i]);
-                const middayFee = isMiddayTariff && (monthOverBelExpected || midExp >= monthBel) ? expTariff.chargeRate : 0;
+                const isDailyFreeSlot = !!(dailyFree && dailyFree.band[i] > 0);
+                let middayFee = 0;
+                if (isMiddayTariff && (monthOverBelExpected || midExp >= monthBel)) middayFee = expTariff.chargeRate;
+                else if (isDailyFreeSlot && (dayOverFreeExpected || dayFreeExp >= dailyFree.freeKwhPerDay)) middayFee = dailyFree.band[i];
                 let sIn = sell[i] - middayFee;
                 let sOver = sIn;
                 let winLeft = Infinity;
@@ -1456,9 +1496,14 @@
                         const keepBel = monthOverBelExpected ? 0 : Math.max(0, monthBel - midExp);
                         curtail += ex - keepBel;
                         ex = keepBel;
+                    } else if (isDailyFreeSlot && sell[i] < dailyFree.band[i] && (dayOverFreeExpected || dayFreeExp + ex > dailyFree.freeKwhPerDay)) {
+                        const keepFree = dayOverFreeExpected ? 0 : Math.max(0, dailyFree.freeKwhPerDay - dayFreeExp);
+                        curtail += ex - keepFree;
+                        ex = keepFree;
                     }
                 }
                 if (isMiddayTariff) midExp += ex;
+                if (isDailyFreeSlot) dayFreeExp += ex;
                 if (demandWeight > 0 && prices.demandSlot && prices.demandSlot[i] && im > dayPeak) dayPeak = im;
                 // Objective cost: in 'realistic' mode, threshold search scores against dampened
                 // forecast prices rather than peeking at exact realized spikes.
@@ -1595,46 +1640,51 @@
 
             // Charge segments (u > 0): clipped/curtailed solar -> exportable solar -> grid.
             const chgSegs = [];
+            const rawChg = [];
             let chgLeft = pRem * eta;
             let blendedChg = false;
             let unblendedChg = null;
             let blendChgS = 0;
+            const pushChgSeg = (slope, w) => {
+                if (w <= 1e-9) return;
+                if (chgSegs.length && slope < chgSegs[chgSegs.length - 1].s) {
+                    if (!blendedChg) {
+                        blendedChg = true;
+                        unblendedChg = rawChg.map((seg) => ({ s: seg.s, w: seg.w }));
+                    }
+                    blendChgS = slope;
+                    let totW = w;
+                    let totVal = slope * w;
+                    while (chgSegs.length && totVal / totW < chgSegs[chgSegs.length - 1].s) {
+                        const prev = chgSegs.pop();
+                        totW += prev.w;
+                        totVal += prev.s * prev.w;
+                    }
+                    chgSegs.push({ s: totVal / totW, w: totW });
+                } else {
+                    chgSegs.push({ s: slope, w });
+                }
+                rawChg.push({ s: slope, w });
+            };
             const curtailForGrid = !!(prices.curtailNegative && sRaw < 0 && bRaw < 0 && !noG && ex0 > 0);
             if (curtailForGrid && chgLeft > 1e-9) {
-                chgSegs.push({ s: b / eta, w: chgLeft });
+                pushChgSeg(b / eta, chgLeft);
             } else {
                 const clipped = ex0 > lim ? ex0 - lim : 0;
                 const expSolar = ex0 - clipped;
                 if (clipped > 1e-9 && chgLeft > 1e-9) {
                     const w1 = Math.min(chgLeft, clipped * eta);
-                    chgSegs.push({ s: 0, w: w1 });
+                    pushChgSeg(0, w1);
                     chgLeft -= w1;
                 }
                 if (expSolar > 1e-9 && chgLeft > 1e-9) {
                     const solSlope = prices.curtailNegative && sRaw < 0 ? 0 : s / eta;
                     const w2 = Math.min(chgLeft, expSolar * eta);
-                    chgSegs.push({ s: solSlope, w: w2 });
+                    pushChgSeg(solSlope, w2);
                     chgLeft -= w2;
                 }
                 if (!noG && chgLeft > 1e-9) {
-                    const gridSlope = b / eta;
-                    if (chgSegs.length && gridSlope < chgSegs[chgSegs.length - 1].s) {
-                        // Rare buy < sell while exporting: blend solar + grid into convex envelope
-                        // and keep unblended solar segments to guard partial charge above continuation value.
-                        blendedChg = true;
-                        unblendedChg = chgSegs.map((seg) => ({ s: seg.s, w: seg.w }));
-                        blendChgS = gridSlope;
-                        let totW = chgLeft;
-                        let totVal = gridSlope * chgLeft;
-                        while (chgSegs.length && totVal / totW < chgSegs[chgSegs.length - 1].s) {
-                            const prev = chgSegs.pop();
-                            totW += prev.w;
-                            totVal += prev.s * prev.w;
-                        }
-                        chgSegs.push({ s: totVal / totW, w: totW });
-                    } else {
-                        chgSegs.push({ s: gridSlope, w: chgLeft });
-                    }
+                    pushChgSeg(b / eta, chgLeft);
                 }
             }
             // Ensure discharge slope <= charge slope at u=0 (convexity).
@@ -1642,7 +1692,7 @@
                 const capS = chgSegs[0].s;
                 for (let k = 0; k < disSegs.length; k++) if (disSegs[k].s > capS) disSegs[k].s = capS;
             }
-            return { disSegs, chgSegs, curtailForGrid, pairSol, pairDis, blendedDis, unblendedDis, blendDisS, blendedChg, unblendedChg, blendChgS };
+            return { disSegs, chgSegs, curtailForGrid, pairSol, pairDis, blendedDis, unblendedDis, blendDisS, blendedChg, unblendedChg, rawChg: blendedChg ? rawChg : null, blendChgS };
         }
 
         // Merge two ascending-slope segment lists and clip to [skipLeft, skipLeft + bCap].
@@ -1777,10 +1827,23 @@
             const savedV = new Array(SLOTS);
             const savedSegs = new Array(SLOTS);
             const overBelNow = monthOverBelExpected || monthMiddayExp >= monthBel;
+            const dailyFreeExpected = (dayIdx) => {
+                if (!dailyFree || dayIdx >= year.days) return false;
+                let dayFreeSolar = 0;
+                const lo = dayIdx * SLOTS;
+                for (let idxS = lo; idxS < lo + SLOTS; idxS++) {
+                    if (dailyFree.band[idxS] > 0 && spare[idxS] > 0) dayFreeSolar += cap ? Math.min(spare[idxS], cap[idxS]) : spare[idxS];
+                }
+                return Math.max(0, dayFreeSolar - bCap / eta) > dailyFree.freeKwhPerDay + 1e-6;
+            };
+            const dayOverFreeExpected = dailyFreeExpected(d);
+            const nextOverFreeExpected = dailyFreeExpected(d + 1);
             for (let slot = horizon - 1; slot >= 0; slot--) {
                 const i = dayStart + slot;
                 const dem = slot < SLOTS && demandWeight > 0 && prices.demandSlot && prices.demandSlot[i];
-                const middayFee = expTariff && expTariff.midday[i] && overBelNow ? expTariff.chargeRate : 0;
+                let middayFee = 0;
+                if (expTariff && expTariff.midday[i] && overBelNow) middayFee = expTariff.chargeRate;
+                else if (dailyFree && dailyFree.band[i] > 0 && (slot < SLOTS ? dayOverFreeExpected : nextOverFreeExpected)) middayFee = dailyFree.band[i];
                 const segs = slotSegments(i, dem, targetPeak, demandWeight, isRealistic, middayFee, bCap);
                 if (slot < SLOTS) {
                     savedV[slot] = vSegs;
@@ -1803,6 +1866,7 @@
             let e = Math.min(E0, bCap);
             let dayPeak = floorPeak;
             let midExp = monthMiddayExp;
+            let dayFreeExp = 0;
             let curDay = capDay;
             let freeUsed = capFreeUsed;
             const winUsed = checkCaps ? capWinUsed.slice() : null;
@@ -1841,14 +1905,16 @@
                     if (gainU < gain0 - 1e-9) u = u0;
                 } else if (segs.blendedChg && u > 1e-12) {
                     const u0 = optimalDeltaE(eBefore, savedV[slot], [], segs.unblendedChg, bCap);
-                    const gainU = vValueRange(savedV[slot], eBefore, eBefore + u) - segIntegral(segs.unblendedChg, u, segs.blendChgS);
-                    const gain0 = vValueRange(savedV[slot], eBefore, eBefore + u0) - segIntegral(segs.unblendedChg, u0, segs.blendChgS);
+                    const costSegs = segs.rawChg || segs.unblendedChg;
+                    const gainU = vValueRange(savedV[slot], eBefore, eBefore + u) - segIntegral(costSegs, u, segs.blendChgS);
+                    const gain0 = vValueRange(savedV[slot], eBefore, eBefore + u0) - segIntegral(costSegs, u0, segs.blendChgS);
                     if (gainU < gain0 - 1e-9) u = u0;
                 }
                 e = Math.max(0, Math.min(bCap, e + u));
                 let im = flows.imp[i] - segs.pairDis;
                 let ex = spare[i] - segs.pairSol;
                 const isMiddayTariff = !!(expTariff && expTariff.midday[i]);
+                const isDailyFreeSlot = !!(dailyFree && dailyFree.band[i] > 0);
                 const s = sell[i];
                 const lim = cap ? cap[i] : Infinity;
                 let chg = segs.pairSol;
@@ -1898,9 +1964,14 @@
                         const keepBel = monthOverBelExpected ? 0 : Math.max(0, monthBel - midExp);
                         curtail += ex - keepBel;
                         ex = keepBel;
+                    } else if (isDailyFreeSlot && s < dailyFree.band[i] && (dayOverFreeExpected || dayFreeExp + ex > dailyFree.freeKwhPerDay)) {
+                        const keepFree = dayOverFreeExpected ? 0 : Math.max(0, dailyFree.freeKwhPerDay - dayFreeExp);
+                        curtail += ex - keepFree;
+                        ex = keepFree;
                     }
                 }
                 if (isMiddayTariff) midExp += ex;
+                if (isDailyFreeSlot) dayFreeExp += ex;
                 if (demandWeight > 0 && prices.demandSlot && prices.demandSlot[i] && im > dayPeak) dayPeak = im;
                 if (checkCaps) {
                     if (prices.free && prices.free[i]) {
@@ -2050,12 +2121,16 @@
         const t = model && model.tariff ? model.tariff : null;
         const exRate = t ? (t.chargeExGst != null ? t.chargeExGst : (t.chargeIncGst || 0) / 1.1) : 0;
         const midday = t && model.midday ? model.midday : null;
+        const df = !t && year.dailyExportFree ? year.dailyExportFree : null;
         for (let i = 0; i < year.n; i++) {
             const inDay = dayMask ? dayMask[i] : ((i % SLOTS) >= DAY_FROM && (i % SLOTS) < DAY_TO);
             if (!inDay) continue;
             if (midday && midday[i]) {
                 const credit = exRate - amberExp[i];
                 if (credit > 0) amberExp[i] = exRate - credit * k;
+            } else if (df && df.band[i] > 0) {
+                const credit = df.band[i] - amberExp[i];
+                if (credit > 0) amberExp[i] = df.band[i] - credit * k;
             } else if (amberExp[i] < 0) {
                 amberExp[i] *= k;
             }
@@ -2110,14 +2185,47 @@
                 const pr = this.pricesOf(plan);
                 const sell = pr.sell;
                 const et = pr.exportTariff;
+                const df = !et ? pr.dailyExportFree : null;
                 let out = null;
                 let off = 0;
-                if (!et) {
+                if (!et && !df) {
                     for (let i = 0; i < exp.length; i++) {
                         if (exp[i] > 0 && sell[i] < 0) {
                             if (!out) out = Float64Array.from(exp);
                             off += exp[i];
                             out[i] = 0;
+                        }
+                    }
+                    return { exp: out || exp, off };
+                }
+                if (df) {
+                    for (let d = 0; d < year.days; d++) {
+                        const lo = d * SLOTS;
+                        const hi = lo + SLOTS;
+                        let bandPos = 0;
+                        const marginal = [];
+                        for (let i = lo; i < hi; i++) {
+                            if (!(exp[i] > 0)) continue;
+                            if (sell[i] < 0) {
+                                if (!out) out = Float64Array.from(exp);
+                                off += exp[i];
+                                out[i] = 0;
+                            } else if (df.band[i] > 0) {
+                                bandPos += exp[i];
+                                if (sell[i] < df.band[i]) marginal.push(i);
+                            }
+                        }
+                        let excess = bandPos - df.freeKwhPerDay;
+                        if (excess > 1e-9 && marginal.length) {
+                            marginal.sort((a, b) => (sell[a] - df.band[a]) - (sell[b] - df.band[b]));
+                            for (let j = 0; j < marginal.length && excess > 1e-9; j++) {
+                                const idxM = marginal[j];
+                                if (!out) out = Float64Array.from(exp);
+                                const cut = Math.min(out[idxM], excess);
+                                out[idxM] -= cut;
+                                off += cut;
+                                excess -= cut;
+                            }
                         }
                     }
                     return { exp: out || exp, off };
@@ -2364,7 +2472,10 @@
                         cleanup();
                         reject(err || new Error('Worker failed'));
                     };
-                    worker.postMessage({ type: 'search', ctx });
+                    const workerCtx = ctx && ctx.year && ctx.year.parts
+                        ? Object.assign({}, ctx, { year: Object.assign({}, ctx.year, { parts: Object.create(null) }) })
+                        : ctx;
+                    worker.postMessage({ type: 'search', ctx: workerCtx });
                 });
                 return res;
             } catch (e) {

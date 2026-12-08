@@ -28,8 +28,8 @@
     /** "Clear saved meter readings": empty the cache, and everything worked out from it. */
     async function clearSavedReadings() {
         closeSettingsMenu();
-        if (state.fetching) {
-            showSettingsMessage('Wait for the Compare in progress to finish, then try again.', 'text-orange-600', 8000);
+        if (state.fetching || state.csvImporting || state.nem12Building || (state.billData && state.billData.loading)) {
+            showSettingsMessage('Wait for the current load or import to finish, then try again.', 'text-orange-600', 8000);
             return;
         }
         const households = app.loadLocalSites().length;
@@ -72,7 +72,7 @@
             closeSettingsMenu();
             if (!window.confirm('Delete ALL saved custom plans? This cannot be undone.')) return;
             const oldCustomPlans = app.storedCustomPlans();
-            localStorage.removeItem('customSupplierPlans');
+            Amber.storageRemove('customSupplierPlans');
             Object.keys(oldCustomPlans).forEach((stateCode) => {
                 if (!state.templates[stateCode]) return;
                 Object.keys(oldCustomPlans[stateCode]).forEach((planName) => {
@@ -105,8 +105,20 @@
         buildSettingsMenu();
         $('settingsBtn').addEventListener('click', (event) => {
             event.stopPropagation();
+            if (app.closeCsvMenu) app.closeCsvMenu();
             const open = $('settingsMenu').classList.toggle('hidden');
             $('settingsBtn').setAttribute('aria-expanded', open ? 'false' : 'true');
+        });
+        $('settingsMenu').addEventListener('keydown', (event) => {
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            const items = Array.from($('settingsMenu').querySelectorAll('[role="menuitem"]'));
+            if (!items.length) return;
+            event.preventDefault();
+            const idx = items.indexOf(document.activeElement);
+            const next = event.key === 'ArrowDown'
+                ? (idx < 0 ? 0 : (idx + 1) % items.length)
+                : (idx <= 0 ? items.length - 1 : idx - 1);
+            items[next].focus();
         });
     }
 

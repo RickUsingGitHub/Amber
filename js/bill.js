@@ -60,7 +60,7 @@
             const count = isoDayCount(parsedPeriod.start, parsedPeriod.end);
             if (count) return count;
         }
-        const anyDays = text.match(/\b(\d{1,2})\s+days\b/i);
+        const anyDays = text.match(/\b(\d{1,3})\s+days\b/i);
         if (anyDays) return parseInt(anyDays[1], 10);
         return null;
     };
@@ -84,7 +84,7 @@
         if (secStart >= 0) {
             const secEndRel = text.substring(secStart).search(/Daily Supply Totals|AMBER FEES|CHARGES TOTAL/i);
             const section = text.substring(secStart, secEndRel >= 0 ? secStart + secEndRel : secStart + 1200);
-            const rowRe = /(\d{1,2}\s+[A-Za-z]{3,9}\s*-\s*\d{1,2}\s+[A-Za-z]{3,9})\s+(\d{1,2})\s+([\d.]+)\s*\$/gi;
+            const rowRe = /(\d{1,2}\s+[A-Za-z]{3,9}\s*-\s*\d{1,2}\s+[A-Za-z]{3,9})\s+(\d{1,3})\s+([\d.]+)\s*\$/gi;
             const bySpan = Object.create(null);
             const spanOrder = [];
             let m;
@@ -100,8 +100,8 @@
             }
             if (spanOrder.length) return bySpan[spanOrder[spanOrder.length - 1]];
         }
-        const daily = lastMatch(/Network\s*-\s*Daily[\s\S]{0,90}?\b(\d{1,2})\s+([\d.]+)\s*\$/gi, text);
-        const metering = lastMatch(/Metering Charge[\s\S]{0,90}?\b(\d{1,2})\s+([\d.]+)\s*\$/gi, text);
+        const daily = lastMatch(/Network\s*-\s*Daily[\s\S]{0,90}?\b(\d{1,3})\s+([\d.]+)\s*\$/gi, text);
+        const metering = lastMatch(/Metering Charge[\s\S]{0,90}?\b(\d{1,3})\s+([\d.]+)\s*\$/gi, text);
         if (daily && metering) {
             const a = toNumber(daily[2]);
             const b = toNumber(metering[2]);
@@ -113,7 +113,7 @@
     };
 
     Amber.parseSubscriptionDollarsPerDay = function (text, days) {
-        const detailed = lastMatch(/Amber Monthly Subscription[\s\S]{0,90}?\b(\d{1,2})\s+([\d.]+)\s*\$([\d.]+)/gi, text);
+        const detailed = lastMatch(/Amber Monthly Subscription[\s\S]{0,90}?\b(\d{1,3})\s+([\d.]+)\s*\$([\d.]+)/gi, text);
         if (detailed) {
             const rate = toNumber(detailed[2]);
             if (rate != null && rate < 20) return rate;
@@ -290,10 +290,10 @@
             subscriptionCost: money(/Amber Fee Totals\s*\(excl GST\):\s*\$\s*([\d,.]+)/i, text)
                 ?? money(/Amber Monthly Subscription\s+\$\s*([\d,.]+)/i, text),
             gst: signedMoney(/GST\s*-?\s*10%\s+(-)?\$\s*(-)?([\d,.]+)/i, text),
-            otherCost: money(/Other Total\s*\(\s*excl GST\):?\s*\$\s*([\d,.]+)/i, text)
-                ?? money(/Other Charges\s+\$\s*([\d,.]+)/i, text),
-            voucherCredit: money(/Voucher[s]? & Concession Totals\s*\(\s*excl GST\):?\s*\$\s*([\d,.]+)/i, text)
-                ?? money(/Vouchers & Concessions\s+\$\s*([\d,.]+)/i, text),
+            otherCost: signedMoney(/Other Total\s*\(\s*excl GST\):?\s*(-)?\$\s*(-)?([\d,.]+)/i, text)
+                ?? signedMoney(/Other Charges\s+(-)?\$\s*(-)?([\d,.]+)/i, text),
+            voucherCredit: signedMoney(/Voucher[s]? & Concession Totals\s*\(\s*excl GST\):?\s*(-)?\$\s*(-)?([\d,.]+)/i, text)
+                ?? signedMoney(/Vouchers & Concessions\s+(-)?\$\s*(-)?([\d,.]+)/i, text),
             chargesTotal: signedMoney(/CHARGES TOTAL\s+(-)?\$\s*(-)?([\d,.]+)/i, text),
             feedInKwh: exportCredits ? exportCredits.exportKwh : (feedIn ? toNumber(feedIn[1]) : null),
             feedInCredit: exportCredits ? exportCredits.credit : fallbackFeedInCredit,

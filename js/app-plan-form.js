@@ -98,6 +98,7 @@
         windowDiv.querySelector('[data-remove-window]').addEventListener('click', () => {
             windowDiv.remove();
             saveAllSettings();
+            schedulePlanRecalc(false);
         });
         container.appendChild(windowDiv);
     }
@@ -113,7 +114,7 @@
         details.classList.toggle('hidden', !open);
         label.textContent = open ? 'Hide this plan\'s prices' : 'Show this plan\'s prices';
         if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-        if (persist !== false) localStorage.setItem('ratesDetailsOpen', open ? 'true' : 'false');
+        if (persist !== false) Amber.storageSet('ratesDetailsOpen', open ? 'true' : 'false');
     }
 
     // ---------- The plan picker ----------
@@ -298,7 +299,7 @@
         }
         const template = state.templates[stateCode][planName];
         if (!template) return;
-        localStorage.setItem(PLAN_SIGNATURE_KEY, Amber.templateSignature(template));
+        Amber.storageSet(PLAN_SIGNATURE_KEY, Amber.templateSignature(template));
 
         $('planName').value = planName;
         updateOtherSupplierHeading();
@@ -361,7 +362,7 @@
     }
 
     function clearPlanInputs() {
-        localStorage.removeItem(PLAN_SIGNATURE_KEY);
+        Amber.storageRemove(PLAN_SIGNATURE_KEY);
         $('planName').value = '';
         updateOtherSupplierHeading();
         document.querySelector('input[name="rateType"][value="flat"]').checked = true;
@@ -400,17 +401,17 @@
 
     function saveAllSettings() {
         savePlanSettings();
-        if (!state.localChargesShown) app.AMBER_CHARGE_FIELDS.forEach((id) => localStorage.setItem(id, $(id).value));
-        localStorage.setItem('selectedSiteId', $('siteSelector').value || '');
+        if (!state.localChargesShown) app.AMBER_CHARGE_FIELDS.forEach((id) => Amber.storageSet(id, $(id).value));
+        Amber.storageSet('selectedSiteId', $('siteSelector').value || '');
     }
 
     /** The plan form on Compare: state, plan, name and every price and time in it. */
     function savePlanSettings() {
-        localStorage.setItem('rateType', document.querySelector('input[name="rateType"]:checked').value);
-        localStorage.setItem('flatRate', $('otherSupplierRate').value);
-        localStorage.setItem('flatFeedInRate', $('otherSupplierFeedInRateFlat').value);
-        localStorage.setItem('flatControlledLoad', $('otherSupplierControlledLoadFlat').value);
-        localStorage.setItem('dailyConnectionRate', $('dailyConnectionRate').value);
+        Amber.storageSet('rateType', document.querySelector('input[name="rateType"]:checked').value);
+        Amber.storageSet('flatRate', $('otherSupplierRate').value);
+        Amber.storageSet('flatFeedInRate', $('otherSupplierFeedInRateFlat').value);
+        Amber.storageSet('flatControlledLoad', $('otherSupplierControlledLoadFlat').value);
+        Amber.storageSet('dailyConnectionRate', $('dailyConnectionRate').value);
 
         const getPeriodSettings = (period) => {
             const container = document.querySelector(`[data-tou-period="${period}"]`);
@@ -426,13 +427,13 @@
             feedIn: $('otherSupplierFeedInRateTou').value
         };
         TOU_PERIODS.forEach((period) => { touConfig[period] = getPeriodSettings(period); });
-        localStorage.setItem('touConfig', JSON.stringify(touConfig));
-        localStorage.setItem('feedInWindows', JSON.stringify(collectWindows($('feedInWindowsContainer'), true)));
-        localStorage.setItem('enableFeedInTou', $('enableFeedInTou').checked ? 'true' : 'false');
-        localStorage.setItem('selectedState', $('stateSelector').value);
-        localStorage.setItem('selectedPlan', $('planSelector').value);
-        localStorage.setItem('planName', $('planName').value);
-        localStorage.setItem('demandSettings', JSON.stringify({
+        Amber.storageSet('touConfig', JSON.stringify(touConfig));
+        Amber.storageSet('feedInWindows', JSON.stringify(collectWindows($('feedInWindowsContainer'), true)));
+        Amber.storageSet('enableFeedInTou', $('enableFeedInTou').checked ? 'true' : 'false');
+        Amber.storageSet('selectedState', $('stateSelector').value);
+        Amber.storageSet('selectedPlan', $('planSelector').value);
+        Amber.storageSet('planName', $('planName').value);
+        Amber.storageSet('demandSettings', JSON.stringify({
             enabled: $('enableDemandTariff').checked,
             rate: $('demandRate').value,
             start: $('demandWindowStart').value,
@@ -442,17 +443,17 @@
     }
 
     function loadAllSettings() {
-        const savedState = localStorage.getItem('selectedState') || 'NSW';
+        const savedState = Amber.storageGet('selectedState') || 'NSW';
         $('stateSelector').value = savedState;
         updatePlanSelector(savedState);
-        const savedPlan = localStorage.getItem('selectedPlan');
+        const savedPlan = Amber.storageGet('selectedPlan');
         if (savedPlan) $('planSelector').value = savedPlan;
-        const savedPlanName = localStorage.getItem('planName');
+        const savedPlanName = Amber.storageGet('planName');
         if (savedPlanName) {
             $('planName').value = savedPlanName;
             updateOtherSupplierHeading();
         }
-        const savedRateType = localStorage.getItem('rateType');
+        const savedRateType = Amber.storageGet('rateType');
         if (savedRateType === 'flat' || savedRateType === 'tou') {
             document.querySelector(`input[name="rateType"][value="${savedRateType}"]`).checked = true;
             if (savedRateType === 'tou') {
@@ -460,11 +461,11 @@
                 $('touRateSection').classList.remove('hidden');
             }
         }
-        const savedFlatRate = localStorage.getItem('flatRate');
+        const savedFlatRate = Amber.storageGet('flatRate');
         if (savedFlatRate !== null) $('otherSupplierRate').value = savedFlatRate;
-        const savedFlatFeedIn = localStorage.getItem('flatFeedInRate');
+        const savedFlatFeedIn = Amber.storageGet('flatFeedInRate');
         if (savedFlatFeedIn !== null) $('otherSupplierFeedInRateFlat').value = savedFlatFeedIn;
-        const savedFlatCl = localStorage.getItem('flatControlledLoad');
+        const savedFlatCl = Amber.storageGet('flatControlledLoad');
         if (savedFlatCl !== null) $('otherSupplierControlledLoadFlat').value = savedFlatCl;
 
         // Saved settings that can't be read (damaged, or from a much older version) are skipped,
@@ -492,7 +493,7 @@
             TOU_PERIODS.forEach((period) => setPeriodSettings(period, config[period]));
         }
 
-        const savedDaily = localStorage.getItem('dailyConnectionRate');
+        const savedDaily = Amber.storageGet('dailyConnectionRate');
         if (savedDaily !== null) $('dailyConnectionRate').value = savedDaily;
         app.loadAmberChargeFields();
 
@@ -511,7 +512,7 @@
         }
 
         const feedInWindows = app.storedJson('feedInWindows', []).filter((win) => win && typeof win === 'object');
-        const savedFeedInTou = localStorage.getItem('enableFeedInTou');
+        const savedFeedInTou = Amber.storageGet('enableFeedInTou');
         if (savedFeedInTou === 'true' || (savedFeedInTou === null && feedInWindows.length)) {
             applyFeedInWindows(feedInWindows);
         } else if (feedInWindows.length) {
@@ -527,7 +528,7 @@
         // name. Prices the user changed themselves are kept until the plan itself changes.
         const plan = $('planSelector').value;
         if (plan && isBuiltInPlan(savedState, plan)
-            && localStorage.getItem(PLAN_SIGNATURE_KEY) !== Amber.templateSignature(state.templates[savedState][plan])) {
+            && Amber.storageGet(PLAN_SIGNATURE_KEY) !== Amber.templateSignature(state.templates[savedState][plan])) {
             applyPlanTemplate({ planOnly: true });
         }
     }
@@ -569,7 +570,7 @@
         const customPlans = storedCustomPlans();
         if (!customPlans[stateCode]) customPlans[stateCode] = {};
         customPlans[stateCode][planName] = plan;
-        localStorage.setItem('customSupplierPlans', JSON.stringify(customPlans));
+        Amber.storageSet('customSupplierPlans', JSON.stringify(customPlans));
         if (!state.templates[stateCode]) state.templates[stateCode] = {};
         state.templates[stateCode][planName] = plan;
         updatePlanSelector(stateCode);
@@ -578,11 +579,27 @@
 
     // ---------- Wiring ----------
 
+    let recalcTimer = null;
+    function schedulePlanRecalc(skipGraphs) {
+        clearTimeout(recalcTimer);
+        if (!state.cachedChannelData || !state.lastFetchedStartDate || state.fetching) {
+            app.updatePlanSavings();
+            return;
+        }
+        recalcTimer = setTimeout(() => {
+            if (state.cachedChannelData && state.lastFetchedStartDate && !state.fetching) {
+                state.batteryShift = null;
+                if (state.monthly) state.monthly.key = null;
+                app.recalculateAndShow(!!skipGraphs);
+            }
+        }, 120);
+    }
+
     /** Wire up the plan form on Compare. Runs once, after loadAllSettings has filled it. */
     function setupPlanForm() {
         if (!$('tou_peak_windows_container').children.length) addTouWindow('peak');
         if (!$('tou_shoulder_windows_container').children.length) addTouWindow('shoulder');
-        setRatesDetailsOpen(localStorage.getItem('ratesDetailsOpen') === 'true', false);
+        setRatesDetailsOpen(Amber.storageGet('ratesDetailsOpen') === 'true', false);
 
         $('ratesDetailsToggle').addEventListener('click', (e) => {
             e.preventDefault();
@@ -618,17 +635,23 @@
         $('addFeedInWindowBtn').addEventListener('click', () => {
             addWindowRow($('feedInWindowsContainer'), { start: '15:00', end: '21:00', days: [1, 2, 3, 4, 5, 6, 0], rate: 10 }, true);
             saveAllSettings();
+            schedulePlanRecalc(false);
         });
         document.querySelectorAll('[data-add-tou-window]').forEach((btn) => {
             btn.addEventListener('click', () => {
                 addTouWindow(btn.getAttribute('data-add-tou-window'));
                 saveAllSettings();
+                schedulePlanRecalc(false);
             });
         });
         // Every other box in the plan form, and on the Start tab's account card, saves as it is typed in.
         document.querySelectorAll('#planChooser input, #planChooser select, #setupSection input').forEach((el) => {
             if (el.type === 'file' || ['stateSelector', 'planSelector', 'planName', 'apiKey', 'rememberApiKey', 'siteSelector'].includes(el.id)) return;
             el.addEventListener('input', saveAllSettings);
+        });
+        $('ratesDetails').addEventListener('change', (e) => {
+            if (e.target && e.target.id === 'cdrPlanFile') return;
+            schedulePlanRecalc(e.target && e.target.id === 'planName');
         });
         $('rateTypeSelector').addEventListener('change', () => {
             const selectedType = document.querySelector('input[name="rateType"]:checked').value;
@@ -662,7 +685,7 @@
                     const customPlans = storedCustomPlans();
                     if (!customPlans[stateCode]) customPlans[stateCode] = {};
                     customPlans[stateCode][importName] = parsed.plan;
-                    localStorage.setItem('customSupplierPlans', JSON.stringify(customPlans));
+                    Amber.storageSet('customSupplierPlans', JSON.stringify(customPlans));
                     updatePlanSelector(stateCode);
                     if (visiblePlanNames(stateCode).includes(importName)) {
                         selectSupplierPlan(importName, { fromChange: true });

@@ -59,9 +59,9 @@
                 EA111: { name: 'Residential demand (introductory)', daily: 57.29, rate: 11.80, demand: { rate: 1.46, window: w('15:00', '21:00', ALL, AUSGRID_SEASONS) } },
                 EA010: { name: 'Residential flat (closed)', daily: 50.86, rate: 12.70 }
             },
-            // Ausgrid's export tariff is mandatory; its 6.85 kWh/day free level is settled on the bill (see EXPORT_TARIFFS.EA029).
+            // Ausgrid's export tariff is mandatory; its 6.83 kWh/day free level is settled on the bill (see EXPORT_TARIFFS.EA029).
             exportTariffs: {
-                EA029: { name: 'Export tariff (mandatory)', bands: [band(1.23, [w('10:00', '15:00')]), band(-3.86, [w('16:00', '21:00')])], settledOnBill: true }
+                EA029: { name: 'Export tariff (mandatory)', bands: [band(1.232, [w('10:00', '15:00')]), band(-3.86, [w('16:00', '21:00')])], settledOnBill: true }
             },
             defaultExport: 'EA029',
             controlled: {

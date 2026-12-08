@@ -24,6 +24,18 @@
         return String(str).replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
     };
 
+    Amber.storageGet = function (key) {
+        try { return localStorage.getItem(key); } catch (e) { return null; }
+    };
+
+    Amber.storageSet = function (key, value) {
+        try { localStorage.setItem(key, value); return true; } catch (e) { return false; }
+    };
+
+    Amber.storageRemove = function (key) {
+        try { localStorage.removeItem(key); return true; } catch (e) { return false; }
+    };
+
     Amber.obfuscate = function (str) {
         if (!str) return str;
         const bytes = typeof TextEncoder === 'function'

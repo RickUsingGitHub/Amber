@@ -123,3 +123,22 @@ console.log('ok: CSV restores 5/30-minute timestamps, midnight, DST, quality, re
     assert(lines[2].includes('"\'@bad"'), `@ prefix neutralized (${lines[2]})`);
 }
 console.log('ok: CSV baseKwh, ex-GST daily summaries and formula-injection neutralization');
+
+// 6. Evoenergy plan hint, idempotent EA029 settlement clearing, and safe storage helpers
+assert.strictEqual(A.hintPlanForNetwork('Evoenergy'), 'ActewAGL Home (Flat)');
+{
+    const ch = {
+        E1: { type: 'general', identifier: 'E1', totalKWh: 10, totalAmberCost: 3.0, usageData: [] },
+        B1: {
+            type: 'feedIn', identifier: 'B1', totalKWh: 10, totalAmberCost: -1.0,
+            usageData: [{ nemTime: '2026-07-15T12:00:00+10:00', kwh: 10, perKwh: -10, duration: 30, date: '2026-07-15' }]
+        }
+    };
+    const ausSite = { network: 'Ausgrid', channels: [{ identifier: 'B1', type: 'feedIn', tariff: 'EA029' }] };
+    A.applyAmberFeedInSettlement(ch, ausSite, 1);
+    assert(ch.B1.amberFeedInSettlement && ch.B1.totalAmberCost < -1.0, 'EA029 settlement applied');
+    A.applyAmberFeedInSettlement(ch, { network: 'Energex', channels: [] }, 1);
+    assert(!ch.B1.amberFeedInSettlement && Math.abs(ch.B1.totalAmberCost - (-1.0)) < 1e-9, 'clearing EA029 settlement restores feedIn totalAmberCost');
+}
+assert.strictEqual(A.storageGet('nonexistent_test_key'), null);
+console.log('ok: Evoenergy hint, idempotent settlement clearing, and safe storage helpers');

@@ -124,4 +124,22 @@ if (failed) {
     console.error(`\n${failed} assertion(s) failed`);
     process.exit(1);
 }
+// Negative voucherCredit / otherCost and 100+ day billing period rows
+const negBillText = [
+    'Billing Period: 105 days',
+    '1 Jul 2026 - 13 Oct 2026',
+    'NETWORK DAILY SUPPLY CHARGES',
+    '1 Jul - 13 Oct 105 1.25 $131.25',
+    'AMBER FEES',
+    'Amber Monthly Subscription 105 0.72 $75.60',
+    'Other Charges -$5.00',
+    'Vouchers & Concessions -$75.00',
+    'CHARGES TOTAL $126.85'
+].join('\n');
+const negParsed = Amber.parseBillCheck(negBillText, 'bill.pdf');
+assert(negParsed.otherCost === -5, 'parseBillCheck parses negative otherCost (-5)');
+assert(negParsed.voucherCredit === -75, 'parseBillCheck parses negative voucherCredit (-75)');
+assert(Amber.parseConnectionDollarsPerDay(negBillText) === 1.25, 'parseConnectionDollarsPerDay handles 105-day rows');
+assert(Amber.parseSubscriptionDollarsPerDay(negBillText, 105) === 0.72, 'parseSubscriptionDollarsPerDay handles 105-day rows');
+
 console.log('\nAll bill parser tests passed');

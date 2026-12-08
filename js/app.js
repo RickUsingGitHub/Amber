@@ -170,7 +170,7 @@
     }
 
     function resetSitesIfKeyChanged(key) {
-        if (state.sitesApiKey && key !== state.sitesApiKey) {
+        if ((state.sitesApiKey && key !== state.sitesApiKey) || (activeFetchKey && key !== activeFetchKey)) {
             Amber.clearSitesCache();
             state.sitesApiKey = null;
             clearComparisonState();
@@ -243,9 +243,9 @@
         }
         $('startDate').value = startStr;
         $('endDate').value = endStr;
-        localStorage.setItem('startDate', startStr);
-        localStorage.setItem('endDate', endStr);
-        fetchAndCompare();
+        Amber.storageSet('startDate', startStr);
+        Amber.storageSet('endDate', endStr);
+        return fetchAndCompare();
     }
 
     function defaultDateRange() {
@@ -255,6 +255,13 @@
     }
 
     // ---------- The dates bar, GST switch and Download menu ----------
+
+    function closeCsvMenu() {
+        const csvMenu = $('csvDropdownMenu');
+        if (!csvMenu) return;
+        csvMenu.classList.add('hidden');
+        $('downloadCsvButton').setAttribute('aria-expanded', 'false');
+    }
 
     /** Wire up the dates bar, the GST switch and the Download menu (which shares its closing with the settings menu). */
     function setupResultTools() {
@@ -279,15 +286,23 @@
         });
 
         const csvMenu = $('csvDropdownMenu');
-        const closeCsvMenu = () => {
-            csvMenu.classList.add('hidden');
-            $('downloadCsvButton').setAttribute('aria-expanded', 'false');
-        };
         $('downloadCsvButton').addEventListener('click', (event) => {
             event.stopPropagation();
             if ($('downloadCsvButton').disabled) return;
+            app.closeSettingsMenu();
             const hidden = csvMenu.classList.toggle('hidden');
             $('downloadCsvButton').setAttribute('aria-expanded', hidden ? 'false' : 'true');
+        });
+        csvMenu.addEventListener('keydown', (event) => {
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            const items = Array.from(csvMenu.querySelectorAll('[role="menuitem"]'));
+            if (!items.length) return;
+            event.preventDefault();
+            const idx = items.indexOf(document.activeElement);
+            const next = event.key === 'ArrowDown'
+                ? (idx < 0 ? 0 : (idx + 1) % items.length)
+                : (idx <= 0 ? items.length - 1 : idx - 1);
+            items[next].focus();
         });
         window.addEventListener('click', (event) => {
             if (!csvMenu.contains(event.target) && !$('downloadCsvButton').contains(event.target)) closeCsvMenu();
@@ -345,7 +360,10 @@
                     amberTotal: p.amberTotal,
                     otherTotal: p.otherTotal,
                     importKwh: p.importKwh,
-                    exportKwh: p.exportKwh
+                    exportKwh: p.exportKwh,
+                    missingDays: p.missingDays,
+                    dataDays: p.dataDays,
+                    gstInclusive: p.gstInclusive
                 });
                 closeCsvMenu();
             });
@@ -363,7 +381,10 @@
                     amberTotal: p.amberTotal,
                     otherTotal: p.otherTotal,
                     importKwh: p.importKwh,
-                    exportKwh: p.exportKwh
+                    exportKwh: p.exportKwh,
+                    missingDays: p.missingDays,
+                    dataDays: p.dataDays,
+                    gstInclusive: p.gstInclusive
                 });
                 closeCsvMenu();
                 if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -395,9 +416,17 @@
     // ---------- Compare ----------
 
     let fetchRun = 0;
+    let activeFetchController = null;
+    let activeFetchKey = null;
 
     function clearComparisonState(opts) {
         ++fetchRun;
+        if (activeFetchController) {
+            activeFetchController.abort();
+            activeFetchController = null;
+        }
+        activeFetchKey = null;
+        if (state.fetching) setFetching(false);
         state.cachedChannelData = null;
         state.cachedAllChannelData = null;
         state.lastResultDataPayload = null;
@@ -428,12 +457,23 @@
     }
 
     function readWhatIfOpts() {
+        const rawEv = $('whatIfEvKm') ? parseFloat($('whatIfEvKm').value) : 0;
         return {
-            evKm: $('whatIfEvKm') ? parseFloat($('whatIfEvKm').value) || 0 : 0,
+            evKm: Number.isFinite(rawEv) && rawEv > 0 ? rawEv : 0,
             evCharge: $('whatIfEvCharge') ? $('whatIfEvCharge').value : 'overnight',
             hotWater: $('whatIfHotWater') ? $('whatIfHotWater').value : '',
             hotWaterRun: $('whatIfHotWaterRun') ? $('whatIfHotWaterRun').value : 'solar'
         };
+    }
+
+    function resetWhatIf() {
+        if ($('whatIfEvKm')) $('whatIfEvKm').value = '0';
+        if ($('whatIfHotWater')) $('whatIfHotWater').value = '';
+        if (state.cachedChannelData && state.lastFetchedStartDate && !state.fetching) {
+            state.monthly = null;
+            state.batteryShift = null;
+            recalculateAndShow(false);
+        }
     }
 
     async function recalculateAndShow(skipGraphs) {
@@ -469,7 +509,7 @@
      * how it is going. Used by Compare and by the bill check, which loads its own period.
      * Returns { items, cachedDays, localMissing, chunkErrors, failedRanges, cacheWriteFailed }.
      */
-    async function loadReadings(site, apiKey, from, to, progress) {
+    async function loadReadings(site, apiKey, from, to, progress, signal) {
         const tell = progress || (() => {});
         const db = await Amber.openDb();
         const rangeDates = [];
@@ -512,39 +552,54 @@
         const report = () => tell({ processedDays, cachedDays, toFetch: datesToFetch.length, chunks: fetchRanges.length, completedChunks });
         report();
         const cacheWrites = [];
-        const chunkResults = await Amber.mapPool(fetchRanges, Amber.FETCH_CONCURRENCY, async (range) => {
-            try {
-                const data = await Amber.fetchUsageRange(apiKey, site.id, range);
-                processedDays += Amber.inclusiveDayCount(range.start, range.end);
-                completedChunks++;
-                report();
+        const chunkAbort = new AbortController();
+        const onExtAbort = () => chunkAbort.abort();
+        if (signal) {
+            if (signal.aborted) chunkAbort.abort();
+            else signal.addEventListener('abort', onExtAbort, { once: true });
+        }
+        let chunkResults;
+        try {
+            chunkResults = await Amber.mapPool(fetchRanges, Amber.FETCH_CONCURRENCY, async (range) => {
+                if (chunkAbort.signal.aborted) return [];
+                try {
+                    const data = await Amber.fetchUsageRange(apiKey, site.id, range, chunkAbort.signal);
+                    if (chunkAbort.signal.aborted) return [];
+                    processedDays += Amber.inclusiveDayCount(range.start, range.end);
+                    completedChunks++;
+                    report();
 
-                const dailyData = {};
-                data.forEach((item) => {
-                    const usageDateStr = Amber.usageDateStr(item);
-                    if (!usageDateStr) return;
-                    if (!dailyData[usageDateStr]) dailyData[usageDateStr] = [];
-                    dailyData[usageDateStr].push(item);
-                });
-                // Cache final days, and remember old days Amber has no data for (never overwriting a non-empty cached day with []).
-                for (let d = range.start; d <= range.end; d = Amber.addDays(d, 1)) {
-                    const dayItems = dailyData[d] || [];
-                    const hadCached = cache.byDate[d] && cache.byDate[d].length > 0;
-                    if (Amber.isCompleteDay(dayItems) || (!dayItems.length && !hadCached && d < emptyCutoff)) {
-                        cacheWrites.push({ id: `${site.id}_${d}`, data: dayItems });
+                    const dailyData = {};
+                    data.forEach((item) => {
+                        const usageDateStr = Amber.usageDateStr(item);
+                        if (!usageDateStr) return;
+                        if (!dailyData[usageDateStr]) dailyData[usageDateStr] = [];
+                        dailyData[usageDateStr].push(item);
+                    });
+                    // Cache final days, and remember old days Amber has no data for (never overwriting a non-empty cached day with []).
+                    for (let d = range.start; d <= range.end; d = Amber.addDays(d, 1)) {
+                        const dayItems = dailyData[d] || [];
+                        const hadCached = cache.byDate[d] && cache.byDate[d].length > 0;
+                        if (Amber.isCompleteDay(dayItems) || (!dayItems.length && !hadCached && d < emptyCutoff)) {
+                            cacheWrites.push({ id: `${site.id}_${d}`, data: dayItems });
+                        }
                     }
+                    return data;
+                } catch (err) {
+                    if (err && (err.cancelled || (chunkAbort.signal.aborted && err.name === 'AbortError'))) return [];
+                    chunkErrors.push(err.message);
+                    failedRanges.push({ range, busy: !!(err.network || err.status === 429) });
+                    if (err && (err.status === 401 || err.status === 403)) chunkAbort.abort();
+                    return [];
                 }
-                return data;
-            } catch (err) {
-                chunkErrors.push(err.message);
-                failedRanges.push({ range, busy: !!(err.network || err.status === 429) });
-                return [];
-            }
-        });
+            }, chunkAbort.signal);
+        } finally {
+            if (signal) signal.removeEventListener('abort', onExtAbort);
+        }
         // The readings are in hand either way: if the browser can't save them (its storage is
         // full, say), carry on and say they'll download again next time.
         let cacheWriteFailed = false;
-        if (cacheWrites.length) {
+        if (cacheWrites.length && !(signal && signal.aborted)) {
             try {
                 await Amber.setUsageDataMany(db, cacheWrites);
             } catch (err) {
@@ -552,7 +607,7 @@
                 cacheWriteFailed = true;
             }
         }
-        chunkResults.forEach((data) => items.push(...data));
+        (chunkResults || []).forEach((data) => { if (data) items.push(...data); });
         return { items, cachedDays, localMissing, chunkErrors, failedRanges, cacheWriteFailed };
     }
 
@@ -561,18 +616,15 @@
         app.saveCustomPlan();
         app.saveAllSettings();
 
-        app.hideResults();
-
         const apiKey = $('apiKey').value.trim();
         const startDateValue = $('startDate').value;
         const endDateValue = $('endDate').value;
         Amber.setApiKey(apiKey, $('rememberApiKey').checked);
-        localStorage.setItem('startDate', startDateValue);
-        localStorage.setItem('endDate', endDateValue);
 
         const chosen = app.selectedSite();
         const localMode = !!(chosen && chosen.local);
         if (!apiKey && !localMode) {
+            app.hideResults();
             selectTab('setup');
             $('apiKey').focus();
             app.showMessage('First connect your Amber account (paste your API key below), or import meter readings if you are not with Amber yet.', true);
@@ -586,8 +638,6 @@
             app.showMessage('End date cannot be before the start date.', true);
             return;
         }
-        if (state.activeTab === 'setup') selectTab(state.resultsTab || 'compare');
-
         const yesterday = Amber.formatForInput(Amber.localYesterday());
         if (startDateValue > yesterday) {
             app.showMessage(`Start date cannot be after yesterday (${app.fmtDate(yesterday)}), because today's meter readings aren't final yet.`, true);
@@ -595,9 +645,16 @@
         }
         const clampedEnd = endDateValue > yesterday ? yesterday : endDateValue;
         if (clampedEnd !== endDateValue) $('endDate').value = clampedEnd;
+        Amber.storageSet('startDate', startDateValue);
+        Amber.storageSet('endDate', clampedEnd);
+        if (state.activeTab === 'setup') selectTab(state.resultsTab || 'compare');
+        app.hideResults();
         const numDays = Amber.inclusiveDayCount(startDateValue, clampedEnd);
 
         const run = ++fetchRun;
+        const controller = new AbortController();
+        activeFetchController = controller;
+        activeFetchKey = localMode ? null : apiKey;
         setFetching(true);
         $('progressBar').style.width = '0%';
 
@@ -610,9 +667,15 @@
             } else {
                 app.showMessage('Fetching your site details...');
                 await Amber.sleep(0);
-                if (run !== fetchRun) return;
+                if (run !== fetchRun || $('apiKey').value.trim() !== apiKey) {
+                    if (run === fetchRun) app.hideMessage();
+                    return;
+                }
                 sites = await Amber.fetchSites(apiKey);
-                if (run !== fetchRun) return;
+                if (run !== fetchRun || $('apiKey').value.trim() !== apiKey) {
+                    if (run === fetchRun) app.hideMessage();
+                    return;
+                }
                 app.populateSites(sites);
                 state.sitesApiKey = apiKey;
             }
@@ -648,14 +711,15 @@
                 const note = `${p.cachedDays} of ${numDays} days from cache; fetching ${p.toFetch} day(s) from Amber (${p.completedChunks}/${p.chunks} chunks)...`;
                 if (p.completedChunks === 0) app.showMessage(note);
                 else $('message').textContent = note;
-            });
+            }, controller.signal);
             if (run !== fetchRun || (app.selectedSite() && app.selectedSite().id) !== targetSiteId) return;
             const selectedUsageData = loaded.items;
             const { chunkErrors, failedRanges, localMissing, cacheWriteFailed } = loaded;
 
             if (!selectedUsageData.length) {
                 if (localMode) throw new Error(`No imported meter data for NMI ${site.nmi} in these dates. Its data covers ${app.fmtDate(site.firstDay || '')} – ${app.fmtDate(site.lastDay || '')}.`);
-                const detail = chunkErrors.length ? chunkErrors.join(' ') : 'No usage returned.';
+                const uniqueErrors = Array.from(new Set(chunkErrors));
+                const detail = uniqueErrors.length ? uniqueErrors.slice(0, 2).join(' ') : 'No usage returned.';
                 throw new Error(detail);
             }
 
@@ -716,8 +780,14 @@
             clearComparisonState({ keepBillData: true });
             app.showMessage(`Error: ${error.message}`, true);
         } finally {
-            setFetching(false);
-            if (run === fetchRun) app.renderBillCheck();
+            if (activeFetchController === controller) {
+                activeFetchController = null;
+                activeFetchKey = null;
+            }
+            if (run === fetchRun) {
+                setFetching(false);
+                app.renderBillCheck();
+            }
         }
     }
 
@@ -758,8 +828,8 @@
         const yesterday = Amber.formatForInput(Amber.localYesterday());
         $('startDate').setAttribute('max', yesterday);
         $('endDate').setAttribute('max', yesterday);
-        const savedStart = localStorage.getItem('startDate');
-        const savedEnd = localStorage.getItem('endDate');
+        const savedStart = Amber.storageGet('startDate');
+        const savedEnd = Amber.storageGet('endDate');
         const clampedSavedEnd = savedEnd && savedEnd > yesterday ? yesterday : savedEnd;
         if (savedStart && clampedSavedEnd && savedStart <= yesterday && savedStart <= clampedSavedEnd) {
             $('startDate').value = savedStart;
@@ -787,8 +857,7 @@
         setupResultTools();
         app.setupSettingsMenu();
 
-        let savedSiteId = null;
-        try { savedSiteId = localStorage.getItem('selectedSiteId'); } catch (e) { /* ignore */ }
+        const savedSiteId = Amber.storageGet('selectedSiteId');
         const savedIsLocal = app.loadLocalSites().some((s) => s.id === savedSiteId);
         const pendingAmberSite = !!(storedKey.key && !savedIsLocal);
         app.populateSites([], { deferLocalFallback: pendingAmberSite });
@@ -808,8 +877,10 @@
             }
             fetchAndCompare();
         } else if (storedKey.key && Amber.AUTO_COMPARE) {
-            applyDatePreset('thisMonth');
-            if (state.activeTab === 'bill') app.ensureBillLoaded({ fromTab: true });
+            const p = applyDatePreset('thisMonth');
+            if (state.activeTab === 'bill') {
+                Promise.resolve(p).then(() => { if (state.activeTab === 'bill') app.ensureBillLoaded({ fromTab: true }); });
+            }
         }
         if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && !navigator.webdriver && /^https?:$/.test(root.location && root.location.protocol || '')) {
             // The version in the URL names sw.js's cache, so a release clears the old one without editing sw.js.
@@ -820,7 +891,7 @@
     // What the other app-*.js files use from this one.
     Object.assign(app, {
         selectTab, syncConnectedUi, clearComparisonState, recalculateAndShow, loadReadings, fetchAndCompare,
-        failedChunksMessage
+        failedChunksMessage, closeCsvMenu, readWhatIfOpts, resetWhatIf
     });
 
     // What the Solar & battery tab (planner-ui.js) reads from the rest of the app.

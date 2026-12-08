@@ -38,8 +38,7 @@
                     day.imp += kwh;
                     if (perKwh >= spike) { s.spikeImportKwh += kwh; s.spikeImportCost += perKwh * kwh / 100; }
                     if (perKwh < 0) { s.negImportKwh += kwh; s.negImportCredit += -perKwh * kwh / 100; }
-                    const nem = item.processedTime ? item.nemTime : Amber.adjustNemTime(item.nemTime);
-                    const parts = Amber.getClockParts(nem, { clock: 'local', timeZone });
+                    const parts = Amber.itemClockParts(item, { clock: 'local', timeZone });
                     if (parts.hours >= 16 && parts.hours < 21) s.eveningImportKwh += kwh;
                 } else {
                     // Amber feed-in perKwh is negative when you are paid. Use settled item cost

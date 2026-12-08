@@ -18,20 +18,23 @@
         const budgets = String($('shiftBudgets').value || '')
             .split(/[,\s]+/).map((v) => parseFloat(v)).filter((v) => Number.isFinite(v) && v >= 0);
         const unique = Array.from(new Set(budgets)).sort((a, b) => a - b).slice(0, 4);
+        const rawWindowKw = parseFloat($('shiftWindowKw').value);
+        const rawExportKw = parseFloat($('shiftExportKw').value);
+        const rawRte = parseFloat($('shiftRte').value);
+        const rawBatt = parseFloat($('shiftBatteryKwh').value);
         return {
             budgets: unique.length ? unique : Amber.REDISPATCH_DEFAULTS.budgets.slice(),
-            windowKw: parseFloat($('shiftWindowKw').value) || Amber.REDISPATCH_DEFAULTS.windowKw,
-            exportKw: parseFloat($('shiftExportKw').value) >= 0 ? parseFloat($('shiftExportKw').value) : Amber.REDISPATCH_DEFAULTS.exportKw,
-            rte: parseFloat($('shiftRte').value) || Amber.REDISPATCH_DEFAULTS.rte,
+            windowKw: Number.isFinite(rawWindowKw) && rawWindowKw >= 0 ? rawWindowKw : Amber.REDISPATCH_DEFAULTS.windowKw,
+            exportKw: Number.isFinite(rawExportKw) && rawExportKw >= 0 ? rawExportKw : Amber.REDISPATCH_DEFAULTS.exportKw,
+            rte: Number.isFinite(rawRte) && rawRte > 0 ? Math.min(100, Math.max(50, rawRte)) : Amber.REDISPATCH_DEFAULTS.rte,
             // Blank = auto (from the meter data); 0 = no battery.
-            batteryKwh: $('shiftBatteryKwh').value.trim() === '' || !(parseFloat($('shiftBatteryKwh').value) >= 0)
-                ? null : parseFloat($('shiftBatteryKwh').value)
+            batteryKwh: $('shiftBatteryKwh').value.trim() === '' || !(rawBatt >= 0) ? null : rawBatt
         };
     }
 
     function loadShiftSettings() {
         try {
-            const s = JSON.parse(localStorage.getItem(SHIFT_SETTINGS_KEY) || 'null');
+            const s = JSON.parse(Amber.storageGet(SHIFT_SETTINGS_KEY) || 'null');
             if (!s) return;
             if (Array.isArray(s.budgets) && s.budgets.length) $('shiftBudgets').value = s.budgets.join(', ');
             if (s.windowKw) $('shiftWindowKw').value = s.windowKw;
@@ -47,7 +50,7 @@
 
     function saveShiftSettings() {
         const p = readShiftParams();
-        localStorage.setItem(SHIFT_SETTINGS_KEY, JSON.stringify(Object.assign({}, p, {
+        Amber.storageSet(SHIFT_SETTINGS_KEY, JSON.stringify(Object.assign({}, p, {
             plan: state.shiftPlan || null, budget: state.shiftBudget != null ? state.shiftBudget : null
         })));
     }

@@ -42,6 +42,8 @@
         shiftPlan: null,
         shiftBudget: null,
         fetching: false,
+        csvImporting: false,
+        nem12Building: false,
         activeTab: null,
         resultsTab: 'compare',
         ready: false,
@@ -56,7 +58,7 @@
     /** JSON saved in the browser, or the fallback when it is missing, damaged or the wrong kind of thing. */
     function storedJson(key, fallback) {
         try {
-            const value = JSON.parse(localStorage.getItem(key));
+            const value = JSON.parse(Amber.storageGet(key));
             if (value == null || typeof value !== 'object' || Array.isArray(value) !== Array.isArray(fallback)) return fallback;
             return value;
         } catch (e) {
@@ -97,10 +99,10 @@
 
     /** Fill Setup's Amber charges from storage (the Amber account's own charges). */
     function loadAmberChargeFields() {
-        let storedConn = localStorage.getItem('amberConnectionRate');
-        const storedSub = localStorage.getItem('amberSubscriptionRate');
-        let storedDemand = localStorage.getItem('amberDemandRate');
-        const storedPrev = ['amberConnectionRatePrev', 'amberSubscriptionRatePrev', 'amberDemandRatePrev'].map((id) => localStorage.getItem(id));
+        let storedConn = Amber.storageGet('amberConnectionRate');
+        const storedSub = Amber.storageGet('amberSubscriptionRate');
+        let storedDemand = Amber.storageGet('amberDemandRate');
+        const storedPrev = ['amberConnectionRatePrev', 'amberSubscriptionRatePrev', 'amberDemandRatePrev'].map((id) => Amber.storageGet(id));
         // Before v1.40 there was one set of charges; the old defaults (and bills that matched them)
         // were 2025-26 charges, so they move to last year and this year starts from the new defaults.
         if (storedPrev.every((v) => v == null)) {

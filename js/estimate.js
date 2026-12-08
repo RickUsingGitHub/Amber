@@ -369,11 +369,11 @@
             const items = [];
             let ok = true;
             const dayBase = Date.parse(`${date}T00:00:00Z`);
+            let freeLeft = exp && exp.freeKwhPerDay ? exp.freeKwhPerDay : 0;
             channels.forEach((ch) => {
                 if (!ok || !ch.days[date]) return;
                 const role = roles[ch.suffix];
                 const len = 1440 / ch.days[date].length; // this day's interval length (a meter can change it)
-                let freeLeft = exp && exp.freeKwhPerDay ? exp.freeKwhPerDay : 0;
                 ch.days[date].forEach((kwh, i) => {
                     if (!ok) return;
                     const endMs = dayBase + (i + 1) * len * 60000;

@@ -8,16 +8,24 @@
      * The caller (app.js fetchAndCompare) caches what comes back (storage.js).
      */
 
-    Amber.sleep = function (ms) {
-        return new Promise((resolve) => setTimeout(resolve, ms));
+    Amber.sleep = function (ms, signal) {
+        if (signal && signal.aborted) return Promise.resolve();
+        return new Promise((resolve) => {
+            const onAbort = () => { clearTimeout(timer); resolve(); };
+            const timer = setTimeout(() => {
+                if (signal) signal.removeEventListener('abort', onAbort);
+                resolve();
+            }, ms);
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        });
     };
 
-    Amber.mapPool = async function (items, limit, fn) {
+    Amber.mapPool = async function (items, limit, fn, signal) {
         const results = new Array(items.length);
         let next = 0;
         let failed = false;
         async function worker() {
-            while (!failed && next < items.length) {
+            while (!failed && !(signal && signal.aborted) && next < items.length) {
                 const index = next++;
                 try {
                     results[index] = await fn(items[index], index);
@@ -46,17 +54,34 @@
 
     Amber.fetchWithTimeout = async function (url, options, timeoutMs) {
         const ms = timeoutMs != null ? timeoutMs : Amber.FETCH_TIMEOUT_MS;
+        const extSignal = options && options.signal;
+        if (extSignal && extSignal.aborted) {
+            const err = new Error('Request cancelled');
+            err.name = 'AbortError';
+            err.cancelled = true;
+            throw err;
+        }
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), ms);
+        let timedOut = false;
+        const onExtAbort = () => controller.abort();
+        if (extSignal) extSignal.addEventListener('abort', onExtAbort, { once: true });
+        const timer = setTimeout(() => { timedOut = true; controller.abort(); }, ms);
         try {
             return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
         } catch (err) {
             if (err && err.name === 'AbortError') {
+                if (extSignal && extSignal.aborted && !timedOut) {
+                    const cancelErr = new Error('Request cancelled');
+                    cancelErr.name = 'AbortError';
+                    cancelErr.cancelled = true;
+                    throw cancelErr;
+                }
                 throw new Error(`Timed out after ${Math.round(ms / 1000)}s contacting Amber. Try again.`);
             }
             throw err;
         } finally {
             clearTimeout(timer);
+            if (extSignal) extSignal.removeEventListener('abort', onExtAbort);
         }
     };
 
@@ -93,17 +118,34 @@
         return Math.min(waitMs + jitter, 60000);
     }
 
-    async function readWithTimeout(promise, ms) {
+    function cancelledError() {
+        const err = new Error('Request cancelled');
+        err.name = 'AbortError';
+        err.cancelled = true;
+        return err;
+    }
+
+    async function readWithTimeout(promise, ms, signal) {
+        if (signal && signal.aborted) throw cancelledError();
         let timer;
+        let onAbort;
         try {
             return await Promise.race([
-                promise,
+                promise.catch((err) => {
+                    if (err && err.name === 'AbortError' && signal && signal.aborted) throw cancelledError();
+                    throw err;
+                }),
                 new Promise((_, reject) => {
                     timer = setTimeout(() => reject(new Error(`Timed out after ${Math.round(ms / 1000)}s contacting Amber. Try again.`)), ms);
+                    if (signal) {
+                        onAbort = () => reject(cancelledError());
+                        signal.addEventListener('abort', onAbort, { once: true });
+                    }
                 })
             ]);
         } finally {
             clearTimeout(timer);
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort);
         }
     }
 
@@ -116,11 +158,24 @@
      */
     Amber.fetchWithRetry = async function (url, options, retries, timeoutMs) {
         const maxAttempts = retries != null ? retries : 1 + (Amber.RETRY_DELAYS_MS || [0, 0, 0]).length;
+        const signal = options && options.signal;
         let lastError = null;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            if (signal && signal.aborted) {
+                const cancelErr = new Error('Request cancelled');
+                cancelErr.name = 'AbortError';
+                cancelErr.cancelled = true;
+                throw cancelErr;
+            }
             const isLast = attempt === maxAttempts - 1;
             const cooldown = rateLimitUntil - Date.now();
-            if (cooldown > 0) await Amber.sleep(Math.min(cooldown, 60000));
+            if (cooldown > 0) await Amber.sleep(Math.min(cooldown, 60000) + Math.floor(Math.random() * 250), signal);
+            if (signal && signal.aborted) {
+                const cancelErr = new Error('Request cancelled');
+                cancelErr.name = 'AbortError';
+                cancelErr.cancelled = true;
+                throw cancelErr;
+            }
             try {
                 const response = await Amber.fetchWithTimeout(url, options, timeoutMs);
                 if (response.status === 429 || response.status >= 500) {
@@ -135,17 +190,18 @@
                         break;
                     }
                     if (response.body && typeof response.body.cancel === 'function') response.body.cancel().catch(() => {});
-                    await Amber.sleep(waitMs);
+                    await Amber.sleep(waitMs, signal);
                     continue;
                 }
                 return response;
             } catch (err) {
+                if (err && err.cancelled) throw err;
                 lastError = err;
                 const timedOut = err && /Timed out after/.test(err.message);
                 const network = Amber.isNetworkError(err);
                 // Deterministic client errors (e.g. invalid header chars) should fail immediately.
                 if (timedOut || !network || isLast) break;
-                await Amber.sleep(retryDelay(attempt));
+                await Amber.sleep(retryDelay(attempt), signal);
             }
         }
         if (lastError && Amber.isNetworkError(lastError)) {
@@ -244,22 +300,26 @@
         return fetchRanges;
     };
 
-    Amber.fetchUsageRange = async function (apiKey, siteId, range) {
+    Amber.fetchUsageRange = async function (apiKey, siteId, range, signal) {
         const params = new URLSearchParams({ startDate: range.start, endDate: range.end });
         const usageUrl = `${Amber.API_URL}/sites/${encodeURIComponent(siteId)}/usage?${params.toString()}`;
-        const response = await Amber.fetchWithRetry(usageUrl, { headers: Amber.authHeaders(apiKey) });
-        const responseText = await readWithTimeout(response.text(), Amber.FETCH_TIMEOUT_MS);
+        const opts = { headers: Amber.authHeaders(apiKey) };
+        if (signal) opts.signal = signal;
+        const response = await Amber.fetchWithRetry(usageUrl, opts);
+        const responseText = await readWithTimeout(response.text(), Amber.FETCH_TIMEOUT_MS, signal);
         if (!response.ok) {
             const detail = await Amber.parseErrorDetail(response, responseText);
             const span = Amber.inclusiveDayCount(range.start, range.end);
             if (response.status === 422 && span > 1 && /too large|maximum \d+ days/i.test(detail)) {
                 const midOffset = Math.ceil(span / 2) - 1;
                 const mid = Amber.addDays(range.start, midOffset);
-                const left = await Amber.fetchUsageRange(apiKey, siteId, { start: range.start, end: mid });
-                const right = await Amber.fetchUsageRange(apiKey, siteId, { start: Amber.addDays(mid, 1), end: range.end });
+                const left = await Amber.fetchUsageRange(apiKey, siteId, { start: range.start, end: mid }, signal);
+                const right = await Amber.fetchUsageRange(apiKey, siteId, { start: Amber.addDays(mid, 1), end: range.end }, signal);
                 return left.concat(right);
             }
-            throw new Error(`Failed to fetch usage for ${range.start} to ${range.end}. Status: ${response.status}. Message: ${detail}`);
+            const err = new Error(`Failed to fetch usage for ${range.start} to ${range.end}. Status: ${response.status}. Message: ${detail}`);
+            err.status = response.status;
+            throw err;
         }
         const apiResponseData = JSON.parse(responseText);
         if (!Array.isArray(apiResponseData)) {

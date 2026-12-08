@@ -46,7 +46,7 @@
             return;
         }
         row.classList.remove('hidden');
-        const saved = localStorage.getItem('selectedSiteId');
+        const saved = Amber.storageGet('selectedSiteId');
         state.sites.forEach((site) => {
             const option = document.createElement('option');
             option.value = site.id;
@@ -108,7 +108,7 @@
             const shown = $('stateSelector').value;
             if (home && home !== shown && state.templates[home] && !state.stateChosenByHand && !app.visiblePlanNames(shown).length) {
                 $('stateSelector').value = home;
-                localStorage.setItem('selectedState', home);
+                Amber.storageSet('selectedState', home);
             }
         }
     }
@@ -132,6 +132,9 @@
         }));
         box.querySelectorAll('[data-local-remove]').forEach((btn) => btn.addEventListener('click', async () => {
             const id = btn.getAttribute('data-local-remove');
+            const target = loadLocalSites().find((s) => s.id === id);
+            const label = target && target.nmi ? `NMI ${target.nmi}` : 'this imported household';
+            if (!window.confirm(`Remove ${label} and its saved meter readings? You will need to import its NEM12 file again to restore it.`)) return;
             const wasSelected = $('siteSelector').value === id;
             saveLocalSites(loadLocalSites().filter((s) => s.id !== id));
             populateSites(state.sites);
@@ -164,6 +167,7 @@
         if (!key) throw new Error('Add your Amber API key first, so the data can be matched to your site.');
         if (!state.sites.some((s) => !s.local) || state.sitesApiKey !== key) {
             const sites = await Amber.fetchSites(key);
+            if ($('apiKey').value.trim() !== key) throw new Error('API key changed while loading sites. Try importing again.');
             populateSites(sites);
             state.sitesApiKey = key;
         }
@@ -195,15 +199,13 @@
         }
     }
 
-    let csvImporting = false;
-
     async function handleUsageCsvFile(file) {
-        if (!file || csvImporting) return;
+        if (!file || state.csvImporting) return;
         if (state.fetching) {
             setUsageImportStatus('Wait for the Compare in progress to finish, then import again.', true);
             return;
         }
-        csvImporting = true;
+        state.csvImporting = true;
         setUsageImportStatus('Reading the file…', false);
         setUsageImportProgress(0);
         try {
@@ -242,25 +244,27 @@
 
             // Compare the whole months now available.
             const span = Amber.wholeMonthSpan(written.concat(parsed.days.filter((d) => cached.byDate[d] && cached.byDate[d].length && !written.includes(d) && d < recentCutoff)).sort());
-            state.cachedChannelData = null;
-            state.lastFetchTimestamp = null;
-            state.monthly = null;
-            state.batteryShift = null;
-            state.batteryDetect = null;
-            state.billData = null;
-            app.renderBillCheck();
             if (span) {
+                state.cachedChannelData = null;
+                state.lastFetchTimestamp = null;
+                state.monthly = null;
+                state.batteryShift = null;
+                state.batteryDetect = null;
+                state.billData = null;
+                app.renderBillCheck();
                 $('startDate').value = span.start;
                 $('endDate').value = span.end;
                 app.selectTab('compare');
                 app.fetchAndCompare();
+            } else {
+                app.clearComparisonState();
             }
         } catch (err) {
             console.error(err);
             setUsageImportProgress(null);
             setUsageImportStatus(err && err.message ? err.message : 'Could not import that file.', true);
         } finally {
-            csvImporting = false;
+            state.csvImporting = false;
             const input = $('usageCsvFile');
             if (input) input.value = '';
         }
@@ -303,7 +307,6 @@
         };
     }
 
-    let nem12Building = false;
     let nem12BuildRun = 0;
 
     function renderNem12Options(keepTariff) {
@@ -368,7 +371,7 @@
                 renderNem12Options(true);
             });
         });
-        $('nem12Build').disabled = !net || nem12Building;
+        $('nem12Build').disabled = !net || state.nem12Building;
     }
 
     async function handleNem12File(file) {
@@ -398,7 +401,7 @@
 
     async function buildNem12Estimate() {
         const p = state.nem12;
-        if (!p || nem12Building) return;
+        if (!p || state.nem12Building) return;
         if (state.fetching) {
             setNem12Status('Wait for the Compare in progress to finish, then try again.', true);
             return;
@@ -407,7 +410,7 @@
         if (!sel.net) { setNem12Status('Choose the electricity network first.', true); return; }
         const nmiData = p.parsed.nmis[p.parsed.nmi];
         const run = ++nem12BuildRun;
-        nem12Building = true;
+        state.nem12Building = true;
         $('nem12Build').disabled = true;
         try {
             setNem12Status('Loading wholesale prices…', false);
@@ -438,7 +441,7 @@
             const list = loadLocalSites().filter((s) => s.id !== site.id);
             list.push(site);
             saveLocalSites(list);
-            localStorage.setItem('selectedSiteId', site.id);
+            Amber.storageSet('selectedSiteId', site.id);
             populateSites(state.sites);
             $('siteSelector').value = site.id;
             syncSiteMode();
@@ -460,7 +463,7 @@
             console.error(err);
             if (run === nem12BuildRun) setNem12Status(err && err.message ? err.message : 'Could not estimate Amber for that file.', true);
         } finally {
-            nem12Building = false;
+            state.nem12Building = false;
             $('nem12Build').disabled = !Amber.NETWORKS[$('nem12Network').value];
         }
     }

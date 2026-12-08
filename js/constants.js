@@ -20,7 +20,7 @@
     // Compare "This month" when the page opens with a saved API key (a test can preset
     // window.Amber.AUTO_COMPARE = false to start idle).
     Amber.AUTO_COMPARE = Amber.AUTO_COMPARE !== false;
-    Amber.APP_VERSION = '1.78';
+    Amber.APP_VERSION = '1.79';
     Amber.TEMPLATES_AS_AT = '2026-07-01';
     // All editable rates (plans, custom, Amber fixed charges) are GST-inclusive,
     // matching Energy Made Easy, DMO/VDO, retailer fact sheets and Amber perKwh.
@@ -136,7 +136,8 @@
         'Energex': '2026-27 DMO (Energex, Flat)',
         'SA Power Networks': '2026-27 DMO (SA Power Networks, Flat)',
         'SAPN': '2026-27 DMO (SA Power Networks, Flat)',
-        'TasNetworks': 'Aurora Peak and Off-Peak (Tariff 93, TOU)'
+        'TasNetworks': 'Aurora Peak and Off-Peak (Tariff 93, TOU)',
+        'Evoenergy': 'ActewAGL Home (Flat)'
     };
 
     if (typeof module === 'object' && module.exports) module.exports = Amber;

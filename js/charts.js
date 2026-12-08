@@ -134,7 +134,7 @@
         const controlledLoadChannel = Amber.mergedChannelOfType(channelData, 'controlledLoad');
         const timeZone = zoneFor(options.state);
         // Average over days that actually have data (failed or missing days would dilute it).
-        const numDays = daysWithData(generalChannel || feedInChannel) || options.numDays || 1;
+        const numDays = daysWithData(generalChannel) || daysWithData(feedInChannel) || options.numDays || 1;
         const newSlots = (n) => Array.from({ length: n }, () => ({ kwh: 0, price: 0, count: 0, otherBuy: 0, otherSell: 0 }));
 
         const intervals = newSlots(48);
@@ -158,7 +158,9 @@
         const avgFeedInPriceData = feedInIntervals.map((i) => i.count > 0 ? (-i.price / i.count) : null);
         const avgOther = options.planConfig ? {
             buy: intervals.map((i) => i.count > 0 ? (i.otherBuy / i.count) : null),
-            sell: intervals.map((i) => i.count > 0 ? (i.otherSell / i.count) : null)
+            sell: intervals.map((i, idx) => (feedInIntervals[idx].count > 0
+                ? (feedInIntervals[idx].otherSell / feedInIntervals[idx].count)
+                : (i.count > 0 ? (i.otherSell / i.count) : null)))
         } : null;
         const refDay = representativeWeekday(options.startDate, options.endDate);
 

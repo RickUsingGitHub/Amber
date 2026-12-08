@@ -16,7 +16,7 @@
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
     Amber.fullIntervalCsv = function (cachedChannelData) {
@@ -107,24 +107,34 @@
     Amber.formatShareSummaryText = function (summary) {
         if (!summary) return '';
         const s = summary;
-        const days = s.numDays || Amber.inclusiveDayCount(s.startDate, s.endDate) || 1;
+        const days = Math.max(1, s.numDays || Amber.inclusiveDayCount(s.startDate, s.endDate) || 1);
+        const missingDays = Math.max(0, Number(s.missingDays) || 0);
+        const dataDays = missingDays > 0 && s.dataDays > 0 ? Number(s.dataDays) : days;
         const plan = s.planName || 'Comparison plan';
         const inKwh = (Number(s.importKwh) || 0).toFixed(1);
         const outKwh = (Number(s.exportKwh) || 0).toFixed(1);
         const amberStr = Amber.money(s.amberTotal || 0);
         const otherStr = Amber.money(s.otherTotal || 0);
+        const gstTag = s.gstInclusive === false ? ' (ex GST)' : '';
+        const startText = Amber.formatDate ? Amber.formatDate(s.startDate) : s.startDate;
+        const endText = Amber.formatDate ? Amber.formatDate(s.endDate) : s.endDate;
+        const periodText = missingDays > 0
+            ? `${startText} to ${endText}, ${dataDays} of ${days} days with readings`
+            : `${startText} to ${endText}, ${days} days`;
         const diff = (Number(s.otherTotal) || 0) - (Number(s.amberTotal) || 0);
         let verdict = 'Amber and ' + plan + ' cost about the same.';
-        if (diff > 0.005) {
+        if (missingDays > 0) {
+            verdict = `Incomplete comparison (${missingDays} day${missingDays === 1 ? '' : 's'} missing) — savings are provisional.`;
+        } else if (diff > 0.005) {
             const pct = s.otherTotal > 0 ? ` (${((diff / s.otherTotal) * 100).toFixed(1)}%)` : '';
             verdict = `Amber was ${Amber.money(diff)}${pct} cheaper than ${plan}.`;
         } else if (diff < -0.005) {
             verdict = `${plan} was ${Amber.money(Math.abs(diff))} cheaper than Amber.`;
         }
         return [
-            `Amber Compare (${s.startDate} to ${s.endDate}, ${days} days)`,
+            `Amber Compare (${periodText})`,
             `Power bought: ${inKwh} kWh | Solar sent out: ${outKwh} kWh`,
-            `Amber: ${amberStr} | ${plan}: ${otherStr}`,
+            `Amber: ${amberStr} | ${plan}: ${otherStr}${gstTag}`,
             `Result: ${verdict}`
         ].join('\n');
     };
@@ -143,6 +153,8 @@
 
         const font = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
         const days = Math.max(1, summary.numDays || Amber.inclusiveDayCount(summary.startDate, summary.endDate) || 1);
+        const missingDays = Math.max(0, Number(summary.missingDays) || 0);
+        const usageDays = Math.max(1, (missingDays > 0 && summary.dataDays > 0) ? Number(summary.dataDays) : days);
         const plan = summary.planName || 'Comparison plan';
         const amberTotal = Number(summary.amberTotal) || 0;
         const otherTotal = Number(summary.otherTotal) || 0;
@@ -152,6 +164,10 @@
         const fmtKwh = (v) => v.toLocaleString('en-AU', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
         const startText = Amber.formatDate ? Amber.formatDate(summary.startDate) : summary.startDate;
         const endText = Amber.formatDate ? Amber.formatDate(summary.endDate) : summary.endDate;
+        const gstLabel = summary.gstInclusive === false ? 'Excl. GST' : 'Incl. GST';
+        const daysSubtitle = missingDays > 0
+            ? `${usageDays} of ${days} days read`
+            : `${days} day${days === 1 ? '' : 's'}`;
 
         const roundBox = (x, y, w, h, r, bg, border, lineW) => {
             ctx.beginPath();
@@ -191,7 +207,7 @@
         ctx.fillText('Amber Compare & Export', 28, 34);
         ctx.fillStyle = '#e0e7ff';
         ctx.font = `14px ${font}`;
-        ctx.fillText(`${startText} to ${endText} · ${days} day${days === 1 ? '' : 's'}`, 28, 56);
+        ctx.fillText(`${startText} to ${endText} · ${daysSubtitle} · ${gstLabel}`, 28, 56);
 
         // Section 1: Household usage (shared across both plans)
         roundBox(28, 92, 704, 86, 10, '#ffffff', '#e5e7eb', 1);
@@ -212,18 +228,18 @@
         ctx.fillText(`↓ ${fmtKwh(importKwh)} kWh`, 46, 145);
         ctx.fillStyle = '#4b5563';
         ctx.font = `13px ${font}`;
-        ctx.fillText(`Power bought from grid (${fmtKwh(importKwh / days)} kWh/day)`, 46, 165);
+        ctx.fillText(`Power bought from grid (${fmtKwh(importKwh / usageDays)} kWh/day)`, 46, 165);
 
         ctx.fillStyle = '#16a34a';
         ctx.font = `bold 20px ${font}`;
         ctx.fillText(`↑ ${fmtKwh(exportKwh)} kWh`, 400, 145);
         ctx.fillStyle = '#4b5563';
         ctx.font = `13px ${font}`;
-        ctx.fillText(`Solar sent out to grid (${fmtKwh(exportKwh / days)} kWh/day)`, 400, 165);
+        ctx.fillText(`Solar sent out to grid (${fmtKwh(exportKwh / usageDays)} kWh/day)`, 400, 165);
 
         // Section 2: Plan cost cards (side-by-side, comparing like with like)
-        const amberWins = diff > 0.005;
-        const otherWins = diff < -0.005;
+        const amberWins = !missingDays && diff > 0.005;
+        const otherWins = !missingDays && diff < -0.005;
 
         roundBox(28, 194, 342, 118, 10, '#ffffff', amberWins ? '#22c55e' : '#e5e7eb', amberWins ? 2 : 1);
         ctx.fillStyle = '#6b7280';
@@ -260,16 +276,19 @@
         ctx.fillText(`Average ${Amber.money(otherTotal / days)} / day (incl. supply & fees)`, 408, 292);
 
         // Section 3: Verdict banner
-        const bannerBg = amberWins ? '#dcfce7' : (otherWins ? '#fee2e2' : '#f3f4f6');
-        const bannerBorder = amberWins ? '#86efac' : (otherWins ? '#fca5a5' : '#d1d5db');
-        const bannerText = amberWins ? '#166534' : (otherWins ? '#991b1b' : '#374151');
+        const bannerBg = missingDays > 0 ? '#fef3c7' : (amberWins ? '#dcfce7' : (otherWins ? '#fee2e2' : '#f3f4f6'));
+        const bannerBorder = missingDays > 0 ? '#fcd34d' : (amberWins ? '#86efac' : (otherWins ? '#fca5a5' : '#d1d5db'));
+        const bannerText = missingDays > 0 ? '#92400e' : (amberWins ? '#166534' : (otherWins ? '#991b1b' : '#374151'));
         roundBox(28, 328, 704, 76, 10, bannerBg, bannerBorder, 1.5);
 
         ctx.fillStyle = bannerText;
         ctx.font = `bold 19px ${font}`;
         let verdict = 'Amber and this plan cost about the same for these dates.';
         let subVerdict = 'Less than 1 cent difference over the period.';
-        if (amberWins) {
+        if (missingDays > 0) {
+            verdict = 'Incomplete comparison — savings are provisional';
+            subVerdict = `${missingDays} of ${days} days have no readings; usage covers ${usageDays} day${usageDays === 1 ? '' : 's'}, fixed charges cover all ${days}.`;
+        } else if (amberWins) {
             const pct = otherTotal > 0 ? ` (${((diff / otherTotal) * 100).toFixed(1)}%)` : '';
             verdict = `Amber was ${Amber.money(diff)}${pct} cheaper than ${plan}`;
             subVerdict = `Saved ${Amber.money(diff / days)}/day · about ${Amber.money((diff / days) * 365)}/year at this rate`;
@@ -280,7 +299,7 @@
         }
         ctx.fillText(fitText(verdict, 668), 46, 360);
         ctx.font = `13px ${font}`;
-        ctx.fillText(subVerdict, 46, 386);
+        ctx.fillText(fitText(subVerdict, 668), 46, 386);
 
         // Footer
         ctx.fillStyle = '#6b7280';

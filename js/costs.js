@@ -772,7 +772,9 @@
             const monthStartDateStr = Amber.formatForInput(monthStartDate);
             const monthEndDateStr = Amber.formatForInput(monthEndDate);
 
-            const amberDemandInfoMonth = Amber.calculateDemandTariff(monthChannelData, amberRates);
+            const amberDemandInfoMonth = Amber.calculateDemandTariff(
+                monthChannelData, amberRates, { from: monthStartDateStr, to: monthEndDateStr }
+            );
             const otherDemandInfoMonth = Amber.calculateOtherDemandTariff(
                 monthChannelData, monthStartDateStr, monthEndDateStr, planConfig, state
             );
@@ -954,7 +956,10 @@
     Amber.applyAmberFeedInSettlement = function (channelTotals, site, numDays, range) {
         Object.keys(channelTotals || {}).forEach((id) => {
             const channel = channelTotals[id];
-            delete channel.amberFeedInSettlement;
+            if (channel.amberFeedInSettlement) {
+                channel.totalAmberCost += channel.amberFeedInSettlement.addBack || 0;
+                delete channel.amberFeedInSettlement;
+            }
             if (channel.amberExportCharge) {
                 channel.totalAmberCost -= channel.amberExportCharge;
                 channel.amberExportCharge = 0;

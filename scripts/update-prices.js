@@ -12,7 +12,7 @@
  *
  * Usage: node scripts/update-prices.js [--from 2024-10] [--to 2026-10] [--refresh N]
  * Months already saved complete are skipped, except the last N (default 2) which are re-fetched.
- * Runs daily from .github/workflows/update-prices.yml.
+ * Runs weekly from .github/workflows/update-prices.yml.
  */
 'use strict';
 
