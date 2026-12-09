@@ -37,7 +37,7 @@
             const s = JSON.parse(Amber.storageGet(SHIFT_SETTINGS_KEY) || 'null');
             if (!s) return;
             if (Array.isArray(s.budgets) && s.budgets.length) $('shiftBudgets').value = s.budgets.join(', ');
-            if (s.windowKw) $('shiftWindowKw').value = s.windowKw;
+            if (s.windowKw != null) $('shiftWindowKw').value = s.windowKw;
             if (s.exportKw != null) $('shiftExportKw').value = s.exportKw;
             if (s.rte) $('shiftRte').value = s.rte;
             if (s.batteryKwh != null) $('shiftBatteryKwh').value = s.batteryKwh;

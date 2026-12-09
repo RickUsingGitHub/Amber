@@ -56,6 +56,7 @@
     function applyAmberBillRates(parsed) {
         const billOk = !!(parsed && parsed.check && parsed.check.ok);
         if (billOk) {
+            cancelBillLoad();
             state.billCheck = parsed.check;
             state.billData = null;
             try { localStorage.setItem(BILL_CHECK_KEY, JSON.stringify(parsed.check)); } catch (e) { /* ignore */ }
@@ -147,6 +148,15 @@
     }
 
     let billLoadRun = 0;
+    let billAbortController = null;
+
+    function cancelBillLoad() {
+        ++billLoadRun;
+        if (billAbortController) {
+            billAbortController.abort();
+            billAbortController = null;
+        }
+    }
 
     /**
      * Load the saved bill's period for the bill check, unless the results on show already cover
@@ -164,14 +174,17 @@
             renderBillCheck();
             return;
         }
-        const run = ++billLoadRun;
+        cancelBillLoad();
+        const run = billLoadRun;
+        const controller = new AbortController();
+        billAbortController = controller;
         state.billData = { key: startKey, loading: true, run };
         renderBillCheck();
         let result;
         let finalSite = initialSite;
         try {
             if (!state.sites.some((site) => !site.local) || state.sitesApiKey !== apiKey) {
-                const fetchedSites = await Amber.fetchSites(apiKey);
+                const fetchedSites = await Amber.fetchSites(apiKey, controller.signal);
                 if (run !== billLoadRun || $('apiKey').value.trim() !== apiKey) return;
                 app.populateSites(fetchedSites);
                 state.sitesApiKey = apiKey;
@@ -179,7 +192,8 @@
             if (run !== billLoadRun) return;
             finalSite = app.selectedSite();
             if (!finalSite || finalSite.local) throw new Error('The selected site is a household imported from NEM12. Choose your Amber site on the Start tab to check this bill.');
-            const loaded = await app.loadReadings(finalSite, apiKey, bill.start, bill.end);
+            const loaded = await app.loadReadings(finalSite, apiKey, bill.start, bill.end, null, controller.signal);
+            if (run !== billLoadRun) return;
             if (!loaded.items.length) throw new Error(loaded.chunkErrors.length ? app.failedChunksMessage(loaded.failedRanges, loaded.chunkErrors) : 'Amber has no meter data for these dates.');
             const channelData = {};
             (finalSite.channels || []).forEach((c) => { channelData[c.identifier] = Amber.emptyChannel(c); });
@@ -187,8 +201,11 @@
             Object.values(channelData).forEach((c) => c.usageData.sort((x, y) => x.nemTime.localeCompare(y.nemTime)));
             result = { key: billKey(bill, finalSite), siteId: finalSite.id, channelData, warning: loaded.chunkErrors.length ? app.failedChunksMessage(loaded.failedRanges, loaded.chunkErrors) : '' };
         } catch (err) {
+            if (controller.signal.aborted || (err && err.cancelled) || run !== billLoadRun) return;
             console.error(err);
             result = { key: billKey(bill, finalSite || app.selectedSite()), error: err && err.message ? err.message : 'Something went wrong.' };
+        } finally {
+            if (billAbortController === controller) billAbortController = null;
         }
         // A different bill, site, or newer request arrived since this started: discard stale result.
         const activeSite = app.selectedSite();
@@ -306,6 +323,7 @@
             if (file) handleAmberBillFile(file);
         });
         $('billCheckClear').addEventListener('click', () => {
+            cancelBillLoad();
             state.billCheck = null;
             state.billCheckError = null;
             state.billData = null;
@@ -317,7 +335,7 @@
 
     // What the other app-*.js files use from this one.
     Object.assign(app, {
-        ensureBillLoaded, renderBillCheck, setupBillCheck
+        ensureBillLoaded, cancelBillLoad, renderBillCheck, setupBillCheck
     });
 
     if (typeof module === 'object' && module.exports) module.exports = Amber;

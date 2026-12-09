@@ -8,7 +8,7 @@ Notes for anyone reviewing this codebase: what it must keep doing, where mistake
 npm install
 npm run build:css
 npm run lint        # ESLint
-npm test            # ~11 unit scripts, then ~70 Playwright tests (~60 s with --workers=2)
+npm test            # 12 unit scripts, then ~77 Playwright tests (~60 s with --workers=2)
 npm run serve       # http://127.0.0.1:4173
 ```
 

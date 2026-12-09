@@ -230,18 +230,24 @@
         sitesCacheKey = null;
     };
 
-    Amber.fetchSites = async function (apiKey) {
+    Amber.fetchSites = async function (apiKey, signal) {
+        if (signal && signal.aborted) {
+            const err = new Error('Request cancelled');
+            err.name = 'AbortError';
+            err.cancelled = true;
+            throw err;
+        }
         if (sitesCache && sitesCacheKey === apiKey) return sitesCache;
-        if (sitesInflight && sitesInflightKey === apiKey) return sitesInflight;
+        if (!signal && sitesInflight && sitesInflightKey === apiKey) return sitesInflight;
 
         const myGen = ++sitesGen;
         sitesInflightKey = apiKey;
         const promise = (async () => {
             let response;
             try {
-                response = await Amber.fetchWithRetry(`${Amber.API_URL}/sites`, {
-                    headers: Amber.authHeaders(apiKey)
-                }, 2, Amber.FETCH_SITES_TIMEOUT_MS);
+                const opts = { headers: Amber.authHeaders(apiKey) };
+                if (signal) opts.signal = signal;
+                response = await Amber.fetchWithRetry(`${Amber.API_URL}/sites`, opts, 2, Amber.FETCH_SITES_TIMEOUT_MS);
             } catch (err) {
                 if (err && /Timed out after/.test(err.message)) {
                     throw new Error('Timed out fetching site details from Amber. Try Compare again.');
@@ -255,7 +261,7 @@
                 const detail = await Amber.parseErrorDetail(response);
                 throw new Error(`Failed to fetch sites. ${detail}`);
             }
-            const sites = await readWithTimeout(response.json(), Amber.FETCH_SITES_TIMEOUT_MS);
+            const sites = await readWithTimeout(response.json(), Amber.FETCH_SITES_TIMEOUT_MS, signal);
             if (!Array.isArray(sites) || !sites.length) throw new Error('No sites found for this API key.');
             if (myGen === sitesGen) {
                 sitesCache = sites;
@@ -321,7 +327,12 @@
             err.status = response.status;
             throw err;
         }
-        const apiResponseData = JSON.parse(responseText);
+        let apiResponseData;
+        try {
+            apiResponseData = JSON.parse(responseText);
+        } catch (e) {
+            throw new Error(`Unexpected response from Amber for ${range.start} to ${range.end}.`);
+        }
         if (!Array.isArray(apiResponseData)) {
             throw new Error(`Unexpected response from Amber for ${range.start} to ${range.end}.`);
         }

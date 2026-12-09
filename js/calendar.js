@@ -370,6 +370,8 @@
         container.querySelectorAll('.has-data').forEach((cell) => {
             cell.addEventListener('mouseenter', (e) => Amber.showDayTooltip(e.currentTarget, context));
             cell.addEventListener('mouseleave', Amber.hideTooltip);
+            cell.addEventListener('focus', (e) => Amber.showDayTooltip(e.currentTarget, context));
+            cell.addEventListener('blur', Amber.hideTooltip);
             cell.addEventListener('click', () => {
                 Amber.hideTooltip();
                 if (typeof context.onDaySelect === 'function') context.onDaySelect(cell.dataset.date);

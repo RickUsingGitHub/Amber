@@ -1058,11 +1058,30 @@
         const out = [];
         daysArr.forEach((d) => {
             const key = String(d || '').trim().toUpperCase();
-            if (key === 'WEEKDAYS') [1, 2, 3, 4, 5].forEach((n) => { if (!out.includes(n)) out.push(n); });
+            if (key === 'ALL') ALL_DAYS.forEach((n) => { if (!out.includes(n)) out.push(n); });
+            else if (key === 'WEEKDAYS') [1, 2, 3, 4, 5].forEach((n) => { if (!out.includes(n)) out.push(n); });
             else if (key === 'WEEKENDS') [0, 6].forEach((n) => { if (!out.includes(n)) out.push(n); });
             else if (CDR_DAY_MAP[key] != null && !out.includes(CDR_DAY_MAP[key])) out.push(CDR_DAY_MAP[key]);
         });
-        return out.length ? out : ALL_DAYS.slice();
+        return out;
+    }
+
+    function cdrPeriodMonths(startDate, endDate) {
+        if (!startDate || !endDate) return null;
+        const smMatch = String(startDate).match(/(?:\d{4}-)?(\d{1,2})-\d{1,2}/);
+        const emMatch = String(endDate).match(/(?:\d{4}-)?(\d{1,2})-\d{1,2}/);
+        if (!smMatch || !emMatch) return null;
+        const sm = parseInt(smMatch[1], 10);
+        const em = parseInt(emMatch[1], 10);
+        if (!(sm >= 1 && sm <= 12 && em >= 1 && em <= 12)) return null;
+        const out = [];
+        let cur = sm;
+        for (let guard = 0; guard < 12; guard++) {
+            out.push(cur);
+            if (cur === em) break;
+            cur = cur === 12 ? 1 : cur + 1;
+        }
+        return out.length && out.length < 12 ? out : null;
     }
 
     function cdrTime(t) {
@@ -1137,11 +1156,14 @@
             }
         }
 
-        const periods = Array.isArray(contract.tariffPeriod) ? contract.tariffPeriod : [];
-        const p0 = periods[0] || contract;
-        const dailyRaw = p0.dailySupplyCharge != null ? p0.dailySupplyCharge
-            : (Array.isArray(p0.dailySupplyCharges) ? p0.dailySupplyCharges[0] : (p0.dailySupplyCharges != null ? p0.dailySupplyCharges : contract.dailySupplyCharge));
-        const daily = cdrCents(dailyRaw, true);
+        const rawPeriods = Array.isArray(contract.tariffPeriod) ? contract.tariffPeriod : [];
+        const periods = rawPeriods.length ? rawPeriods : [contract];
+        const p0 = periods[0];
+        const dailyPeriod = periods.find((p) => p.dailySupplyCharge != null || p.dailySupplyCharges != null) || p0;
+        const dailyRaw = dailyPeriod.dailySupplyCharge != null ? dailyPeriod.dailySupplyCharge
+            : (Array.isArray(dailyPeriod.dailySupplyCharges) ? dailyPeriod.dailySupplyCharges[0]
+                : (dailyPeriod.dailySupplyCharges != null ? dailyPeriod.dailySupplyCharges : contract.dailySupplyCharge));
+        const daily = cdrCents(dailyRaw, true, true);
 
         let cl = 0;
         const clArr = Array.isArray(contract.controlledLoad) ? contract.controlledLoad : [];
@@ -1149,7 +1171,7 @@
             const cl0 = clArr[0];
             const clRate = (cl0.singleRate && Array.isArray(cl0.singleRate.rates) && cl0.singleRate.rates[0] && cl0.singleRate.rates[0].unitPrice)
                 || (Array.isArray(cl0.timeOfUseRates) && cl0.timeOfUseRates[0] && Array.isArray(cl0.timeOfUseRates[0].rates) && cl0.timeOfUseRates[0].rates[0] && cl0.timeOfUseRates[0].rates[0].unitPrice);
-            if (clRate != null) cl = cdrCents(clRate, true);
+            if (clRate != null) cl = cdrCents(clRate, true, true);
         }
 
         let feedIn = 0;
@@ -1159,17 +1181,33 @@
         const activeFits = retailerFits.length ? retailerFits : fitArr;
         const addVaryingFit = (band) => {
             if (!band || typeof band !== 'object') return;
-            const rawRate = (Array.isArray(band.rates) && band.rates[0] && band.rates[0].unitPrice != null)
-                ? band.rates[0].unitPrice : (band.amount != null ? band.amount : 0);
-            const r = cdrCents(rawRate, false);
+            const rates = Array.isArray(band.rates) ? band.rates : [];
+            const rawRate = (rates[0] && rates[0].unitPrice != null)
+                ? rates[0].unitPrice : (band.amount != null ? band.amount : 0);
+            const r = cdrCents(rawRate, false, true);
+            const capVol = rates.length >= 2 && Number(rates[0] && rates[0].volume) > 0 ? Number(rates[0].volume) : null;
+            const overRate = capVol && rates[1] && rates[1].unitPrice != null ? cdrCents(rates[1].unitPrice, false, true) : null;
             const tvs = Array.isArray(band.timeVariations) ? band.timeVariations : [];
             if (!tvs.length) {
-                feedIn = r;
+                if (capVol) {
+                    const win = { start: '00:00', end: '23:59', days: ALL_DAYS.slice(), rate: r, capKwh: capVol };
+                    if (overRate != null) { win.overRate = overRate; feedIn = overRate; }
+                    feedInWindows.push(win);
+                } else {
+                    feedIn = r;
+                }
                 return;
             }
             tvs.forEach((tv) => {
                 if (tv && tv.startTime && tv.endTime) {
-                    feedInWindows.push({ start: cdrTime(tv.startTime), end: cdrTime(tv.endTime), days: cdrDays(tv.days), rate: r });
+                    const days = cdrDays(tv.days);
+                    if (!days.length) return;
+                    const win = { start: cdrTime(tv.startTime), end: cdrTime(tv.endTime), days, rate: r };
+                    if (capVol) {
+                        win.capKwh = capVol;
+                        if (overRate != null) win.overRate = overRate;
+                    }
+                    feedInWindows.push(win);
                 } else {
                     feedIn = r;
                 }
@@ -1178,9 +1216,18 @@
         activeFits.forEach((fit) => {
             if (!fit || typeof fit !== 'object') return;
             if (fit.singleTariff && Array.isArray(fit.singleTariff.rates) && fit.singleTariff.rates[0]) {
-                feedIn = cdrCents(fit.singleTariff.rates[0].unitPrice, false);
+                const stRates = fit.singleTariff.rates;
+                const firstRate = cdrCents(stRates[0].unitPrice, false, true);
+                const capVol = stRates.length >= 2 && Number(stRates[0].volume) > 0 ? Number(stRates[0].volume) : null;
+                if (capVol && stRates[1] && stRates[1].unitPrice != null) {
+                    const over = cdrCents(stRates[1].unitPrice, false, true);
+                    feedIn = over;
+                    feedInWindows.push({ start: '00:00', end: '23:59', days: ALL_DAYS.slice(), rate: firstRate, capKwh: capVol, overRate: over });
+                } else {
+                    feedIn = firstRate;
+                }
             } else if (fit.singleTariff && fit.singleTariff.amount != null) {
-                feedIn = cdrCents(fit.singleTariff.amount, false);
+                feedIn = cdrCents(fit.singleTariff.amount, false, true);
             } else if (Array.isArray(fit.timeVaryingTariffs)) {
                 fit.timeVaryingTariffs.forEach(addVaryingFit);
             } else if (fit.timeVaryingTariffs && typeof fit.timeVaryingTariffs === 'object') {
@@ -1191,30 +1238,31 @@
         });
 
         const demand = { e: false };
-        const demArr = (Array.isArray(p0.demandCharges) && p0.demandCharges) || (Array.isArray(contract.demandCharges) && contract.demandCharges) || [];
+        const demPeriod = periods.find((p) => Array.isArray(p.demandCharges) && p.demandCharges.length);
+        const demArr = (demPeriod && demPeriod.demandCharges) || (Array.isArray(contract.demandCharges) && contract.demandCharges) || [];
         if (demArr.length) {
             const d0 = demArr[0];
             let dRate = cdrCents(d0.amount != null ? d0.amount : d0.unitPrice, true, true);
             if (String(d0.measureUnit || '').toUpperCase() === 'MONTH' || String(d0.chargePeriod || '').toUpperCase() === 'MONTH') {
                 dRate = Math.round((dRate / 30.4375) * 10000) / 10000;
             }
+            const demDays = cdrDays(d0.days);
             demand.e = dRate > 0;
             demand.r = dRate;
             demand.s = cdrTime(d0.startTime || '16:00');
             demand.f = cdrTime(d0.endTime || '21:00');
-            demand.days = cdrDays(d0.days);
+            demand.days = demDays.length ? demDays : ALL_DAYS.slice();
         }
 
-        const touRates = Array.isArray(p0.timeOfUseRates) ? p0.timeOfUseRates : [];
-        const blockModel = String(p0.rateBlockUType || '').toLowerCase();
-        const isTou = blockModel === 'timeofuserates' || touRates.length > 0;
+        const isTou = periods.some((p) => String(p.rateBlockUType || '').toLowerCase() === 'timeofuserates'
+            || (Array.isArray(p.timeOfUseRates) && p.timeOfUseRates.length > 0));
         const clock = 'local';
         const timeZone = Amber.STATE_TIMEZONES[state || 'NSW'];
 
         if (!isTou) {
             const sr = p0.singleRate || contract.singleRate || {};
             const r0 = (Array.isArray(sr.rates) && sr.rates[0] && sr.rates[0].unitPrice) != null ? sr.rates[0].unitPrice : sr.generalUnitPrice;
-            const flat = cdrCents(r0, true);
+            const flat = cdrCents(r0, true, true);
             const suffix = dist ? `(${dist}, Flat)` : '(Flat)';
             const name = [brand, display, suffix].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
             return {
@@ -1231,33 +1279,52 @@
             offpeak: { rate: 0 }
         };
         const offpeakBands = [];
-        touRates.forEach((tr) => {
-            const type = String(tr.type || '').toUpperCase();
-            const rate = cdrCents(Array.isArray(tr.rates) && tr.rates[0] ? tr.rates[0].unitPrice : tr.unitPrice, true);
-            const wins = [];
-            const tvList = Array.isArray(tr.timeVariations) ? tr.timeVariations : (Array.isArray(tr.timeOfUse) ? tr.timeOfUse : []);
-            tvList.forEach((tv) => {
-                if (tv.startTime && tv.endTime) {
-                    wins.push({ start: cdrTime(tv.startTime), end: cdrTime(tv.endTime), days: cdrDays(tv.days) });
+        periods.forEach((p) => {
+            const pMonths = periods.length > 1 ? cdrPeriodMonths(p.startDate, p.endDate) : null;
+            const touRates = Array.isArray(p.timeOfUseRates) ? p.timeOfUseRates : [];
+            if (!touRates.length) {
+                const sr = p.singleRate;
+                const r0 = sr && ((Array.isArray(sr.rates) && sr.rates[0] && sr.rates[0].unitPrice) != null ? sr.rates[0].unitPrice : sr.generalUnitPrice);
+                if (r0 != null) {
+                    const flatSeasonRate = cdrCents(r0, true, true);
+                    offpeakBands.push({ rate: flatSeasonRate, wins: [] });
+                }
+                return;
+            }
+            touRates.forEach((tr) => {
+                const type = String(tr.type || '').toUpperCase();
+                const rateObj = Array.isArray(tr.rates) && tr.rates[0] ? tr.rates[0] : null;
+                const rate = cdrCents(rateObj ? rateObj.unitPrice : tr.unitPrice, true, true);
+                const wins = [];
+                const tvList = Array.isArray(tr.timeVariations) ? tr.timeVariations : (Array.isArray(tr.timeOfUse) ? tr.timeOfUse : []);
+                tvList.forEach((tv) => {
+                    if (tv.startTime && tv.endTime) {
+                        const days = cdrDays(tv.days);
+                        if (!days.length) return;
+                        const win = { start: cdrTime(tv.startTime), end: cdrTime(tv.endTime), days };
+                        if (pMonths) win.months = pMonths.slice();
+                        wins.push(win);
+                    }
+                });
+                if (rate === 0 && wins.length) {
+                    if (!tou.free) tou.free = { rate: 0, windows: [] };
+                    if (rateObj && Number(rateObj.volume) > 0 && !tou.free.capKwh) tou.free.capKwh = Number(rateObj.volume);
+                    tou.free.windows.push(...wins);
+                } else if (type === 'PEAK') {
+                    if (rate > tou.peak.rate) tou.peak.rate = rate;
+                    tou.peak.windows.push(...wins);
+                } else if (type === 'SHOULDER') {
+                    if (rate > tou.shoulder.rate) tou.shoulder.rate = rate;
+                    tou.shoulder.windows.push(...wins);
+                } else if (type === 'OFF_PEAK' || type === 'OFFPEAK') {
+                    offpeakBands.push({ rate, wins });
+                } else if (wins.length) {
+                    if (!tou.shoulder.rate) {
+                        tou.shoulder.rate = rate;
+                        tou.shoulder.windows.push(...wins);
+                    }
                 }
             });
-            if (rate === 0 && wins.length) {
-                if (!tou.free) tou.free = { rate: 0, windows: [] };
-                tou.free.windows.push(...wins);
-            } else if (type === 'PEAK') {
-                tou.peak.rate = rate;
-                tou.peak.windows.push(...wins);
-            } else if (type === 'SHOULDER') {
-                tou.shoulder.rate = rate;
-                tou.shoulder.windows.push(...wins);
-            } else if (type === 'OFF_PEAK' || type === 'OFFPEAK') {
-                offpeakBands.push({ rate, wins });
-            } else if (wins.length) {
-                if (!tou.shoulder.rate) {
-                    tou.shoulder.rate = rate;
-                    tou.shoulder.windows.push(...wins);
-                }
-            }
         });
         if (offpeakBands.length) {
             // Base off-peak is the unwindowed band (if any), else the highest-rate off-peak band;

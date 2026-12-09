@@ -41,11 +41,18 @@
                     const parts = Amber.itemClockParts(item, { clock: 'local', timeZone });
                     if (parts.hours >= 16 && parts.hours < 21) s.eveningImportKwh += kwh;
                 } else {
-                    // Amber feed-in perKwh is negative when you are paid. Use settled item cost
-                    // so two-way export tariffs (e.g. Ausgrid EA029) aren't understated or miscounted as negative.
-                    const earnDollars = (c.amberFeedInSettlement && typeof Amber.settledFeedInItemCost === 'function')
-                        ? -Amber.settledFeedInItemCost(c, item)
-                        : (-perKwh * kwh / 100);
+                    // Amber feed-in perKwh is negative when you are paid. Restore any embedded EA029
+                    // midday export fee on base kwh (even if What-If absorbed all midday solar).
+                    const settled = c.amberFeedInSettlement;
+                    let earnDollars = -perKwh * kwh / 100;
+                    if (settled && settled.tariff && kwh > 0) {
+                        const t = settled.tariff;
+                        const exRate = t.chargeExGst != null ? t.chargeExGst : (t.chargeIncGst || 0) / 1.1;
+                        const parts = Amber.itemClockParts(item, { clock: t.clock || 'local', timeZone: t.timeZone || 'Australia/Sydney' });
+                        if (Amber.intervalEndInWindow(parts, t.middayStart, t.middayEnd)) {
+                            earnDollars += exRate * kwh / 100;
+                        }
+                    }
                     const earn = kwh > 0 ? (earnDollars / kwh) * 100 : -perKwh;
                     s.exportKwh += kwh;
                     s.exportEarn += earnDollars;

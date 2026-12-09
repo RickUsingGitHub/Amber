@@ -426,6 +426,7 @@
             activeFetchController = null;
         }
         activeFetchKey = null;
+        app.cancelPlanRecalc();
         if (state.fetching) setFetching(false);
         state.cachedChannelData = null;
         state.cachedAllChannelData = null;
@@ -436,11 +437,15 @@
         state.lastFetchedStartDate = null;
         state.lastFetchedEndDate = null;
         state.lastFetchTimestamp = null;
+        state.lastFetchIncomplete = false;
         state.lastFetchedSiteId = null;
         state.amberCostBaseline = null;
         state.batteryShift = null;
         state.batteryDetect = null;
-        if (!(opts && opts.keepBillData)) state.billData = null;
+        if (!(opts && opts.keepBillData)) {
+            app.cancelBillLoad();
+            state.billData = null;
+        }
         app.hideResults();
         $('calendar-container').innerHTML = '';
         app.updatePlanSavings();
@@ -671,7 +676,7 @@
                     if (run === fetchRun) app.hideMessage();
                     return;
                 }
-                sites = await Amber.fetchSites(apiKey);
+                sites = await Amber.fetchSites(apiKey, controller.signal);
                 if (run !== fetchRun || $('apiKey').value.trim() !== apiKey) {
                     if (run === fetchRun) app.hideMessage();
                     return;
@@ -688,6 +693,7 @@
             if (!channels.length) throw new Error('No channels found for this site.');
 
             const cacheFresh = state.cachedChannelData
+                && !state.lastFetchIncomplete
                 && state.lastFetchTimestamp
                 && (Date.now() - state.lastFetchTimestamp < Amber.CACHE_FRESH_MS)
                 && startDateValue === state.lastFetchedStartDate
@@ -748,7 +754,8 @@
             state.lastFetchedSiteId = targetSiteId;
             state.cachedChannelData = channelTotalsSelectedPeriod;
             state.cachedAllChannelData = channelTotalsSelectedPeriod;
-            state.lastFetchTimestamp = Date.now();
+            state.lastFetchIncomplete = chunkErrors.length > 0;
+            state.lastFetchTimestamp = chunkErrors.length ? null : Date.now();
             state.dailySummaries = summaries;
             state.demandInfoForTooltip = monthlyDemandInfo;
 

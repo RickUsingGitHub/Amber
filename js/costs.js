@@ -1067,6 +1067,29 @@
             if (!byDay[d]) byDay[d] = [];
             byDay[d].push({ item, parts });
         });
+        const feedInChannels = Object.values(channelTotals).filter((ch) => ch && ch.type === 'feedIn');
+        const feedInByTime = Object.create(null);
+        feedInChannels.forEach((ch) => {
+            (ch.usageData || []).forEach((item) => {
+                if (!item.nemTime) return;
+                if (!feedInByTime[item.nemTime]) feedInByTime[item.nemTime] = [];
+                feedInByTime[item.nemTime].push(item);
+            });
+        });
+        const addLoadToSlot = (genItem, amount) => {
+            let rem = amount;
+            const slotExports = genItem.nemTime && feedInByTime[genItem.nemTime];
+            if (slotExports) {
+                for (let i = 0; i < slotExports.length && rem > 1e-12; i++) {
+                    const take = Math.min(slotExports[i].kwh, rem);
+                    if (take > 0) {
+                        slotExports[i].kwh -= take;
+                        rem -= take;
+                    }
+                }
+            }
+            if (rem > 0) genItem.kwh += rem;
+        };
 
         const evDaily = evKm > 0 ? (evKm / 365) * 0.17 * 1.1 : 0;
         const evWin = WHAT_IF_WINDOWS[o.evCharge] || WHAT_IF_WINDOWS.overnight;
@@ -1084,27 +1107,29 @@
                 const slots = inWindow(evWin);
                 if (slots.length) {
                     const add = evDaily / slots.length;
-                    slots.forEach(({ item }) => { item.kwh += add; addedKwh += add; });
+                    slots.forEach(({ item }) => { addLoadToSlot(item, add); addedKwh += add; });
                 }
             }
             if (hwDaily > 0) {
                 const slots = inWindow(hwWin);
                 if (slots.length) {
                     const add = hwDaily / slots.length;
-                    slots.forEach(({ item }) => { item.kwh += add; addedKwh += add; });
+                    slots.forEach(({ item }) => { addLoadToSlot(item, add); addedKwh += add; });
                 }
             }
         });
 
-        let sumKwh = 0;
-        let sumAmber = 0;
-        general.usageData.forEach((item) => {
-            const k = Amber.absKwh(item.kwh);
-            sumKwh += k;
-            sumAmber += ((parseFloat(item.perKwh) || 0) / 100) * k;
+        [general, ...feedInChannels].forEach((ch) => {
+            let sumKwh = 0;
+            let sumAmber = 0;
+            (ch.usageData || []).forEach((item) => {
+                const k = Amber.absKwh(item.kwh);
+                sumKwh += k;
+                sumAmber += ((parseFloat(item.perKwh) || 0) / 100) * k;
+            });
+            ch.totalKWh = sumKwh;
+            ch.totalAmberCost = sumAmber;
         });
-        general.totalKWh = sumKwh;
-        general.totalAmberCost = sumAmber;
         return { addedKwh };
     };
 

@@ -540,7 +540,7 @@
             if (wi.evKm > 0) parts.push(`${Math.round(wi.evKm).toLocaleString('en-AU')} km/yr EV charging`);
             if (wi.hotWater === 'heatpump') parts.push('heat-pump hot water');
             if (parts.length) {
-                whatIfBanner.innerHTML = `What-if active: totals on Compare, Month by month, Free? and Usage include ${Amber.escapeHTML(parts.join(' and '))} on top of your meter readings. <button type="button" id="resetWhatIfBtn" class="ml-2 font-medium text-indigo-700 underline hover:text-indigo-900">Reset what-if</button>`;
+                whatIfBanner.innerHTML = `What-if active: totals on Compare, Month by month, Free? and Usage charts/calendar include ${Amber.escapeHTML(parts.join(' and '))} on top of your meter readings (More numbers, Bill? and CSV backups still use real meter readings). <button type="button" id="resetWhatIfBtn" class="ml-2 font-medium text-indigo-700 underline hover:text-indigo-900">Reset what-if</button>`;
                 whatIfBanner.classList.remove('hidden');
                 const resetBtn = $('resetWhatIfBtn');
                 if (resetBtn) resetBtn.addEventListener('click', app.resetWhatIf);

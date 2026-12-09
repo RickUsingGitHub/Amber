@@ -265,3 +265,99 @@ test('More Stats honours GST toggle, negative daily supply is clamped, and futur
     const exStats = await page.locator('#moreStatsTable').innerText();
     expect(exStats).toContain('20.0 c/kWh');
 });
+
+test('Failed Compare chunk retries immediately on next click instead of being blocked by cacheFresh', async ({ page }) => {
+    let usageCalls = 0;
+    let failSecondChunk = true;
+    await page.addInitScript(() => {
+        const key = 'amber-compare-export-secure-key';
+        const ob = (s) => btoa(s.split('').map((c, i) => String.fromCharCode(c.charCodeAt(0) ^ key.charCodeAt(i % key.length))).join(''));
+        window.Amber = Object.assign(window.Amber || {}, { AUTO_COMPARE: false, RETRY_DELAYS_MS: [1, 1] });
+        if (!localStorage.getItem('amberApiKey')) localStorage.setItem('amberApiKey', ob('fake-api-key'));
+    });
+    await page.route('**/sites', (route) => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([{
+            id: 'site123', nmi: '4102000000', network: 'Ausgrid', status: 'active',
+            channels: [{ identifier: 'E1', type: 'general', tariff: 'EA116' }]
+        }])
+    }));
+    await page.route('**/usage*', async (route) => {
+        usageCalls += 1;
+        const url = new URL(route.request().url());
+        const start = url.searchParams.get('startDate');
+        const end = url.searchParams.get('endDate');
+        if (start === '2025-01-08' && failSecondChunk) {
+            await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ message: 'Temp error' }) });
+            return;
+        }
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(makeUsage(start, end)) });
+    });
+
+    await page.goto('/');
+    await page.fill('#startDate', '2025-01-01');
+    await page.fill('#endDate', '2025-01-10');
+    await page.click('#fetchData');
+    await expect(page.locator('#message')).toContainText("Couldn't load 3 day(s)", { timeout: 10000 });
+    await expect(page.locator('#results-table-container')).toContainText('Incomplete comparison', { timeout: 10000 });
+
+    const callsAfterFirst = usageCalls;
+    failSecondChunk = false;
+    await page.click('#fetchData');
+    await expect(page.locator('#message')).toBeHidden({ timeout: 10000 });
+    await expect(page.locator('#results-table-container')).toContainText('10 days', { timeout: 10000 });
+    await expect(page.locator('#results-table-container')).not.toContainText('Incomplete comparison');
+    expect(usageCalls).toBeGreaterThan(callsAfterFirst);
+});
+
+test('Free? tab preserves Max grid draw = 0 across page reload', async ({ page }) => {
+    await setupAmber(page);
+    await page.goto('/');
+    await page.fill('#startDate', '2025-11-01');
+    await page.fill('#endDate', '2025-11-30');
+    await page.click('#fetchData');
+    await page.waitForSelector('#resultsSection:not(.hidden)', { timeout: 10000 });
+
+    await page.click('#tab-free');
+    await expect(page.locator('#shiftWindowKw')).toBeVisible();
+    await page.fill('#shiftWindowKw', '0');
+    await page.locator('#shiftWindowKw').dispatchEvent('change');
+
+    await page.reload();
+    await page.fill('#startDate', '2025-11-01');
+    await page.fill('#endDate', '2025-11-30');
+    await page.click('#fetchData');
+    await page.click('#tab-free');
+    await page.waitForSelector('#batteryShiftSection:not(.hidden)', { timeout: 10000 });
+    await expect(page.locator('#shiftWindowKw')).toHaveValue('0');
+});
+
+test('Solar+? preserves edits to existing solar/battery across tab switch before first run', async ({ page }) => {
+    await setupAmber(page, {
+        site: {
+            id: 'siteSol', nmi: '4102111111', network: 'Ausgrid', status: 'active',
+            channels: [{ identifier: 'E1', type: 'general', tariff: 'EA116' }]
+        }
+    });
+    // Populate 365 days in IndexedDB cache directly via usage route for 2025-11-01..2026-10-31? Even simpler: import a short NEM12 via Start? No, Solar+? needs 365 days.
+    // Intercept IndexedDB / load 365 days via fetch for Last 12 months.
+    await page.goto('/');
+    await page.fill('#startDate', '2025-01-01');
+    await page.fill('#endDate', '2025-12-31');
+    await page.click('#fetchData');
+    await page.waitForSelector('#resultsSection:not(.hidden)', { timeout: 30000 });
+
+    await page.click('#tab-plan');
+    await expect(page.locator('#planInputs')).toBeVisible();
+    await page.fill('#planExistingSolarKw', '6.6');
+    await page.locator('#planExistingSolarKw').dispatchEvent('change');
+    await page.fill('#planExistingBatteryKwh', '13.5');
+    await page.locator('#planExistingBatteryKwh').dispatchEvent('change');
+
+    // Switch away to Compare before running, then come back to Solar+?
+    await page.click('#tab-compare');
+    await page.click('#tab-plan');
+    await expect(page.locator('#planExistingSolarKw')).toHaveValue('6.6');
+    await expect(page.locator('#planExistingBatteryKwh')).toHaveValue('13.5');
+});

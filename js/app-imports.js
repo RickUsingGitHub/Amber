@@ -256,7 +256,7 @@
                 $('endDate').value = span.end;
                 app.selectTab('compare');
                 app.fetchAndCompare();
-            } else {
+            } else if (written.length) {
                 app.clearComparisonState();
             }
         } catch (err) {

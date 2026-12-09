@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-for (const name of ['constants', 'time', 'templates', 'costs', 'storage', 'monthly', 'csv', 'import']) require('../js/' + name + '.js');
+for (const name of ['constants', 'time', 'templates', 'costs', 'storage', 'monthly', 'csv', 'import', 'stats']) require('../js/' + name + '.js');
 const A = global.Amber;
 const item = (id, date, kwh, price = 0) => ({ channelIdentifier: id, date, nemTime: date + 'T12:30:00+10:00', duration: 30, kwh, perKwh: price });
 const channel = (id, type, items) => ({ identifier: id, type, usageData: items, totalAmberCost: items.reduce((s, i) => s + i.kwh * i.perKwh / 100, 0) });
@@ -142,3 +142,31 @@ assert.strictEqual(A.hintPlanForNetwork('Evoenergy'), 'ActewAGL Home (Flat)');
 }
 assert.strictEqual(A.storageGet('nonexistent_test_key'), null);
 console.log('ok: Evoenergy hint, idempotent settlement clearing, and safe storage helpers');
+
+// 7. What-If midday load absorbs same-slot solar exports before importing, while More Stats & CSV backup keep baseKwh.
+{
+    const wiSol = {
+        E1: A.emptyChannel({ identifier: 'E1', type: 'general' }),
+        B1: A.emptyChannel({ identifier: 'B1', type: 'feedIn', tariff: 'EA029' })
+    };
+    const wiItems = [];
+    for (let i = 0; i < 10; i++) {
+        const nemTime = `2026-07-01T${String(10 + Math.floor(i / 2)).padStart(2, '0')}:${i % 2 ? '30' : '00'}:00+10:00`;
+        wiItems.push({ type: 'Usage', date: '2026-07-01', channelIdentifier: 'E1', channelType: 'general', nemTime, duration: 30, kwh: 0, perKwh: 30, quality: 'billable' });
+        wiItems.push({ type: 'Usage', date: '2026-07-01', channelIdentifier: 'B1', channelType: 'feedIn', nemTime, duration: 30, kwh: 0.5, perKwh: -2, quality: 'billable' });
+    }
+    A.processUsageData(wiItems, wiSol, true);
+    A.applyWhatIfLoads(wiSol, { evKm: 0, hotWater: 'heatpump', hotWaterRun: 'solar', people: 3 }, 'NSW');
+    // 3 kWh heat pump during 10:00-15:00 (0.3 kWh per slot) absorbs from 0.5 kWh/slot solar: E1 stays 0, B1 drops 5.0 -> 2.0 kWh.
+    near(wiSol.E1.totalKWh, 0);
+    near(wiSol.B1.totalKWh, 2.0);
+    A.applyAmberFeedInSettlement(wiSol, { network: 'Ausgrid', channels: [{ identifier: 'B1', type: 'feedIn', tariff: 'EA029' }] }, 1);
+    const msWi = A.moreStats(wiSol, { timeZone: 'Australia/Sydney' });
+    near(msWi.importKwh, 0);
+    near(msWi.exportKwh, 5.0);
+    assert(msWi.avgExportCents > 2.5 && msWi.avgExportCents < 4.0,
+        `moreStats keeps EA029 real-meter earnings on baseKwh (${msWi.avgExportCents.toFixed(2)} c/kWh)`);
+    const backupParsed = A.parseAmberUsageCsv(A.fullIntervalCsv(wiSol));
+    near(backupParsed.channels.B1.kwh, 5.0);
+}
+console.log('ok: What-If midday load absorbs solar exports first while More Stats and CSV keep real meter readings');
