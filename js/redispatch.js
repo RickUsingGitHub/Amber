@@ -253,7 +253,8 @@
         const days = Object.create(null);
         const feedInByTime = Object.create(null);
         const day = (dateStr, parts) => days[dateStr] || (days[dateStr] = {
-            parts, free: [], freeByTime: Object.create(null), freeSlots: [], loads: Object.create(null), premium: [], premiumBattery: [], battery: []
+            parts, free: [], freeByTime: Object.create(null), freeSlots: [], loads: Object.create(null),
+            premium: [], premiumByTime: Object.create(null), premiumSlots: [], premiumBattery: [], battery: []
         });
 
         Object.keys(channelTotals || {}).forEach((id) => {
@@ -285,6 +286,13 @@
                     const inBattWin = Amber.timeInWindow(parts, p.batteryExportStart, p.batteryExportEnd);
                     if (premiums.some((w) => Amber.windowMatches(w, parts))) {
                         d.premium.push(item);
+                        let pSlot = d.premiumByTime[item.nemTime];
+                        if (!pSlot) {
+                            pSlot = { primary: item, items: [] };
+                            d.premiumByTime[item.nemTime] = pSlot;
+                            d.premiumSlots.push(pSlot);
+                        }
+                        pSlot.items.push(item);
                         if (inBattWin) d.premiumBattery.push(item);
                     } else if (inBattWin) {
                         d.battery.push(item);
@@ -371,11 +379,11 @@
 
             // 3. Move remaining battery exports into the best feed-in window (respecting per-slot exportKw & cap).
             const premiumLeft = premiumNonBattKwh + premiumBattLeft;
-            const premHeadroom = d.premium.reduce((s, it) => {
-                const slotCap = exportKw * ((parseFloat(it.duration) || 30) / 60);
+            const premHeadroom = d.premiumSlots.reduce((s, slot) => {
+                const slotCap = exportKw * ((parseFloat(slot.primary.duration) || 30) / 60);
                 // Account for any reduction on premiumBattery items scaled back in Step 2.
-                const cur = (premiumBattKwh > 0 && d.premiumBattery.includes(it))
-                    ? it.kwh * (premiumBattLeft / premiumBattKwh) : it.kwh;
+                const cur = slot.items.reduce((a, it) => a + ((premiumBattKwh > 0 && d.premiumBattery.includes(it))
+                    ? it.kwh * (premiumBattLeft / premiumBattKwh) : it.kwh), 0);
                 return s + Math.max(0, slotCap - cur);
             }, 0);
             let exportRoom = hasBattery && hasPremiumToday
@@ -422,7 +430,7 @@
             summary.addedWindowImportKwh += windowImport;
             if (batteryKwh > 0) scaleItems(d.battery, batteryLeft / batteryKwh);
             if (premiumBattKwh > 0) scaleItems(d.premiumBattery, premiumBattLeft / premiumBattKwh);
-            spreadCapped(d.premium, retimed + extraExport, exportKw, null);
+            spreadCapped(d.premiumSlots, retimed + extraExport, exportKw, null);
         });
 
         Object.keys(out).forEach((id) => {

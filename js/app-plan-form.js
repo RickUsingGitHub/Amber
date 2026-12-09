@@ -183,6 +183,7 @@
     }
 
     function selectSupplierPlan(planName, opts) {
+        cancelPlanRecalc();
         const options = opts || {};
         const selector = $('planSelector');
         const next = planName || '';
@@ -580,6 +581,10 @@
     // ---------- Wiring ----------
 
     let recalcTimer = null;
+    function cancelPlanRecalc() {
+        clearTimeout(recalcTimer);
+        recalcTimer = null;
+    }
     function schedulePlanRecalc(skipGraphs) {
         clearTimeout(recalcTimer);
         if (!state.cachedChannelData || !state.lastFetchedStartDate || state.fetching) {
@@ -706,7 +711,7 @@
     Object.assign(app, {
         visiblePlanNames, updatePlanSelector, isBuiltInPlan, selectSupplierPlan,
         createPlanObjectFromForm, clearPlanInputs, saveAllSettings, loadAllSettings,
-        mergeCustomPlans, storedCustomPlans, saveCustomPlan, setupPlanForm
+        mergeCustomPlans, storedCustomPlans, saveCustomPlan, cancelPlanRecalc, setupPlanForm
     });
 
     if (typeof module === 'object' && module.exports) module.exports = Amber;

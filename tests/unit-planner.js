@@ -956,6 +956,32 @@ assert(plans.some((p) => p.config.tou && p.config.tou.free && p.config.tou.free.
         }, 'Australia/Sydney');
         assert(zeroGas.gasSaving === 0 && zeroGas.kwh.heating > 0, `explicit centsPerMJ=0 gives $0 gas saving (got ${zeroGas.gasSaving})`);
     }
+
+    // 27. Two-way dailyExportFree with a small battery keeps free-allowance midday exports when wholesale is +0.5c (< 1.0c fee).
+    {
+        const sDays = 1;
+        const sYear = {
+            ok: true, first: '2026-07-01', last: '2026-07-01', dates: ['2026-07-01'], days: 1, n: 48,
+            filled: [], imp: new Float64Array(48).fill(0.1), exp: new Float64Array(48), cl: new Float64Array(48),
+            amberImp: new Float64Array(48).fill(30), amberCl: new Float64Array(48), amberExp: new Float64Array(48).fill(-0.5),
+            demandFlag: new Uint8Array(48), hasFeedIn: false, hasCl: false, parts: Object.create(null),
+            dailyExportFree: { freeKwhPerDay: 9, band: new Float64Array(48) }
+        };
+        for (let s = 20; s < 32; s++) {
+            sYear.exp[s] = 2.0; // 24 kWh midday solar
+            sYear.dailyExportFree.band[s] = 1.0; // 1.0 c/kWh export charge above 9 kWh/day
+            sYear.amberExp[s] = -0.5 + 1.0; // +0.5 c/kWh wholesale < 1.0 c/kWh fee
+        }
+        const sModel = { rates: { connectionCents: 100, subscriptionCents: 80, demandCents: 0 }, tariff: null };
+        const sPrep = Amber.plannerPrepare({ year: sYear, plans: [{ name: 'Amber', amber: true }], state: 'SA', amberModel: sModel, switchOffNegative: true });
+        const sNoBatt = Amber.plannerEvaluate(sPrep, 'Amber', 0, 0);
+        const sWithBatt = Amber.plannerEvaluate(sPrep, 'Amber', 0, 5);
+        const sSum = (a) => a.reduce((acc, x) => acc + x, 0);
+        assert(sNoBatt.switchedOff > 10 && near(sSum(sNoBatt.exp), 9, 0.05) && sWithBatt.cost.total <= sNoBatt.cost.total
+            && sSum(sWithBatt.exp) >= 8.5,
+        `SAPN dailyExportFree with +0.5c wholesale preserves 9 kWh free allowance with battery (noBatt exp=${sSum(sNoBatt.exp).toFixed(1)}, withBatt exp=${sSum(sWithBatt.exp).toFixed(1)}, bill $${sWithBatt.cost.total.toFixed(2)} <= $${sNoBatt.cost.total.toFixed(2)})`);
+        void sDays;
+    }
 }
 
 Promise.all(pending).then(finish, (err) => { console.error(err); failed += 1; finish(); });

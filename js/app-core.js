@@ -30,6 +30,7 @@
         lastFetchedStartDate: null,
         lastFetchedEndDate: null,
         lastFetchTimestamp: null,
+        lastFetchIncomplete: false,
         lastFetchedSiteId: null,
         usageChart: null,
         dailyUsageChart: null,

@@ -49,6 +49,10 @@
         if (ui.chart) { ui.chart.destroy(); ui.chart = null; }
         const resEl = $('planResults');
         if (resEl) resEl.classList.add('hidden');
+        const pt = $('planProgressText');
+        if (pt) pt.textContent = '';
+        const pr = $('planProgress');
+        if (pr) pr.classList.add('hidden');
     }
 
     const $ = (id) => document.getElementById(id);
@@ -75,7 +79,8 @@
         });
         out.planExcluded = { companies: Array.from(ui.excluded.companies), plans: Array.from(ui.excluded.plans) };
         const before = loadSettings();
-        if (before.siteId) out.siteId = before.siteId;
+        if (ui.site && ui.site.id) out.siteId = ui.site.id;
+        else if (before.siteId) out.siteId = before.siteId;
         try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(out)); } catch (e) { /* ignore */ }
     }
 
@@ -393,6 +398,7 @@
             $('planExistingFacing').value = 'north';
             $('planExistingBatteryKwh').value = detected.battery ? 10 : 0;
             $('planExistingBatteryKw').value = 5;
+            saveSettings();
         }
         $('planExistingHint').textContent = existingHint(detected, year);
         $('planInputs').classList.remove('hidden');
@@ -772,7 +778,9 @@
         }
         const opt = Object.assign({}, x.opt, {
             free: r.dayBaseBill, planOnly: bill(x.plan, 0, 0), solarOnly: bill(x.plan, x.solarKw, 0),
-            batteryBills: x.batteryKwh > 0 ? x.opt.batteryBills.map((bb) => ({ kwh: bb.kwh, bill: bill(x.plan, x.solarKw, bb.kwh) })) : []
+            batteryBills: x.batteryKwh > 0
+                ? x.opt.batteryBills.filter((bb) => bb.kwh <= x.batteryKwh).map((bb) => ({ kwh: bb.kwh, bill: bill(x.plan, x.solarKw, bb.kwh) }))
+                : []
         });
         opt.today = opt.free;
         r.dayCache[key] = { fin: Amber.plannerFinance(opt, r.f) };

@@ -1319,7 +1319,7 @@
             if (dailyFree) {
                 let dayFreeSolar = 0;
                 for (let i = dayStart; i < dayStart + SLOTS; i++) {
-                    if (dailyFree.band[i] > 0 && spare[i] > 0) dayFreeSolar += cap ? Math.min(spare[i], cap[i]) : spare[i];
+                    if (dailyFree.band[i] > 0 && spare[i] > 0 && sell[i] >= dailyFree.band[i]) dayFreeSolar += cap ? Math.min(spare[i], cap[i]) : spare[i];
                 }
                 dayOverFreeExpected = Math.max(0, dayFreeSolar - bCapAll / eta) > dailyFree.freeKwhPerDay + 1e-6;
             }
@@ -1832,7 +1832,7 @@
                 let dayFreeSolar = 0;
                 const lo = dayIdx * SLOTS;
                 for (let idxS = lo; idxS < lo + SLOTS; idxS++) {
-                    if (dailyFree.band[idxS] > 0 && spare[idxS] > 0) dayFreeSolar += cap ? Math.min(spare[idxS], cap[idxS]) : spare[idxS];
+                    if (dailyFree.band[idxS] > 0 && spare[idxS] > 0 && sell[idxS] >= dailyFree.band[idxS]) dayFreeSolar += cap ? Math.min(spare[idxS], cap[idxS]) : spare[idxS];
                 }
                 return Math.max(0, dayFreeSolar - bCap / eta) > dailyFree.freeKwhPerDay + 1e-6;
             };

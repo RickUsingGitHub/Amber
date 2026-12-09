@@ -79,7 +79,7 @@ const clockA = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 const clockB = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 assert(clockA === clockB, 'clock parts are cached on the usage item');
 assert(clockA.hours === 17, 'cached Melbourne DST hour is 17');
-assert(Amber.APP_VERSION === '1.79', 'app version is 1.79');
+assert(Amber.APP_VERSION === '1.80', 'app version is 1.80');
 {
     // The yearly price update (each 1 July: templates.js, networks.js, Amber's charges in constants.js,
     // see REVIEW.md "Yearly maintenance") is due. This fails once the prices are 13 months old.
@@ -335,6 +335,47 @@ assert(Amber.timeInWindow({ timeValue: 2330 }, '16:00', '23:59') === true && Amb
     const localNoExport = { local: true, network: 'Ausgrid', estimate: { exportCode: '' }, channels: [{ type: 'feedIn' }] };
     assert(Amber.resolveExportTariff(localNoExport, { type: 'feedIn' }) === null,
         'local NEM12 Ausgrid site with exportCode="" does not force EA029');
+}
+{
+    const multiCdr = Amber.parseCdrPlan({
+        displayName: 'Seasonal CDR Plan',
+        brandName: 'TestCo',
+        geography: { distributors: ['Ausgrid'] },
+        electricityContract: {
+            tariffPeriod: [
+                {
+                    startDate: '04-01', endDate: '05-31',
+                    dailySupplyCharges: '5.20',
+                    rateBlockUType: 'singleRate',
+                    singleRate: { rates: [{ unitPrice: '0.25' }] }
+                },
+                {
+                    startDate: '11-01', endDate: '03-31',
+                    dailySupplyCharges: '5.20',
+                    rateBlockUType: 'timeOfUseRates',
+                    timeOfUseRates: [
+                        { type: 'FREE', rates: [{ unitPrice: '0', volume: 24 }], timeVariations: [{ days: ['ALL'], startTime: '11:00', endTime: '14:00' }] },
+                        { type: 'PEAK', rates: [{ unitPrice: '0.50' }], timeVariations: [{ days: ['MON', 'TUE', 'WED', 'THU', 'FRI'], startTime: '15:00', endTime: '21:00' }] },
+                        { type: 'SHOULDER', rates: [{ unitPrice: '0.30' }], timeVariations: [{ days: ['PUBLIC_HOLIDAYS'], startTime: '00:00', endTime: '23:59' }] },
+                        { type: 'OFF_PEAK', rates: [{ unitPrice: '0.20' }] }
+                    ]
+                }
+            ],
+            solarFeedInTariff: [{ payerType: 'RETAILER', singleTariff: { rates: [{ unitPrice: '0.08', volume: 8 }, { unitPrice: '0.03' }] } }]
+        }
+    });
+    assert(multiCdr && multiCdr.ok && Math.abs(multiCdr.plan.daily - 572) < 0.02,
+        `CDR $5.20/day supply charge parsed as 572 c/day inc GST (got ${multiCdr && multiCdr.plan && multiCdr.plan.daily})`);
+    assert(multiCdr.plan.rateType === 'tou' && multiCdr.plan.tou.peak.windows.length === 1
+        && JSON.stringify(multiCdr.plan.tou.peak.windows[0].months) === '[11,12,1,2,3]',
+    'CDR multi-period tariffPeriod preserves seasonal peak window and months');
+    assert(!multiCdr.plan.tou.shoulder || multiCdr.plan.tou.shoulder.windows.length === 0,
+        'CDR PUBLIC_HOLIDAYS-only timeVariation is skipped rather than converted to every day');
+    assert(multiCdr.plan.tou.free && multiCdr.plan.tou.free.capKwh === 24,
+        'CDR free window volume parsed as capKwh');
+    assert(Math.abs(multiCdr.plan.feedIn - 3) < 0.02 && multiCdr.plan.feedInWindows.length === 1
+        && multiCdr.plan.feedInWindows[0].capKwh === 8 && Math.abs(multiCdr.plan.feedInWindows[0].rate - 8) < 0.02,
+    'CDR tiered FiT preserves capKwh=8 and overRate=3c');
 }
 
 if (failed) {

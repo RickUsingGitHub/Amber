@@ -283,6 +283,20 @@ assert(near(row.shifted[1], 30 * (1.52 - 15 * 0.15)), `month total at 20 kWh/day
         const freeItems = resEven.channels.E1.usageData.filter((it) => Amber.timeInWindow(Amber.getClockParts(it.nemTime, twoSlotPlan), '12:00', '13:00'));
         assert(freeItems.length === 2 && near(freeItems[0].kwh, 4) && near(freeItems[1].kwh, 4),
             `spreadCapped shares remaining gridCapRoom evenly across exporting slots (${freeItems.map((it) => it.kwh.toFixed(2)).join(', ')})`);
+
+        // Multi-register feedIn (B1 + B2) in d.premiumSlots enforces a single exportKw cap per nemTime slot.
+        const multiB = channels(dayData('2026-10-14', { '09:00': 1 }, { '22:00': 4 }));
+        const premOnlyPlan = Object.assign({}, solarMax, {
+            feedInWindows: [{ start: '18:00', end: '18:30', days: [0, 1, 2, 3, 4, 5, 6], rate: 15 }]
+        });
+        const premB1 = multiB.B1.usageData.find((it) => Amber.timeInWindow(Amber.clockPartsForItem(it, premOnlyPlan, 'NSW'), '18:00', '18:30'));
+        multiB.B2 = Amber.emptyChannel({ identifier: 'B2', type: 'feedIn' });
+        multiB.B2.usageData.push(Object.assign({}, premB1, { channelIdentifier: 'B2', kwh: 0 }));
+        const resMultiB = Amber.redispatchForPlan(multiB, premOnlyPlan, 'NSW', { budgetKwh: 0, rte: 90, windowKw: 10, exportKw: 5, batteryKwh: 10 });
+        const outB1 = resMultiB.channels.B1.usageData.find((it) => it.nemTime === premB1.nemTime).kwh;
+        const outB2 = resMultiB.channels.B2.usageData[0].kwh;
+        assert(outB1 + outB2 <= 2.5 + 1e-6 && near(outB1 + outB2, 2.5, 1e-6),
+            `multi-register feedIn premiumSlots caps combined export at exportKw*0.5h (got ${(outB1 + outB2).toFixed(2)} <= 2.5)`);
     }
 
     if (failed) {

@@ -18,8 +18,8 @@ index.html               The whole page: header, dates bar, tab bar, six tab pan
 css/input.css            Tailwind source (base layer + a few component classes)
 css/app.css              Built CSS (npm run build:css), committed
 js/                      Application code (see the module map)
-data/prices/<REGION>/    AEMO 5-minute wholesale prices, one JSON per month (NSW1, QLD1, SA1, VIC1)
-data/solar/<town>.json   PVGIS typical-year hourly weather for 22 towns
+data/prices/<REGION>/    AEMO 5-minute wholesale prices, one JSON per month (NSW1, QLD1, SA1, TAS1, VIC1)
+data/solar/<town>.json   PVGIS typical-year hourly weather for 24 towns
 scripts/static-server.js Tiny static server for development and Playwright (port 4173)
 scripts/update-prices.js Downloads AEMO prices into data/prices (run weekly by a GitHub Action)
 scripts/update-solar.js  Downloads PVGIS weather into data/solar (run by hand)
