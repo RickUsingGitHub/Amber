@@ -838,7 +838,7 @@
         lines.push(`<p class="text-lg">Next year's bill: <strong>${dollars(best.bill)}</strong>, against <strong>${dollars(r.base)}</strong> with nothing new on ${esc(label(r.compare.plan))}${r.compareWith ? '' : ` (the cheapest plan ${r.allow.size < r.plans.length ? 'you\'d use ' : ''}for you as things are)`}: <strong class="${best.saving >= 0 ? 'text-green-700' : 'text-red-700'}">${dollars(Math.abs(best.saving))} a year ${best.saving >= 0 ? 'less' : 'more'}</strong>.</p>`);
         if (hardware) {
             lines.push(`<p>What to ask installers for: <strong>${esc(orderText(best))}</strong>. <span class="text-sm text-gray-600">${esc(orderNote(best))}</span></p>`);
-            lines.push(`<p>Up front: <strong>${dollars(fin.capex.total)}</strong> after ${dollars(fin.capex.rebates)} of rebates. It ${paybackText(fin)}, and over ${r.f.years} years it's worth <strong>${dollars(fin.npv)}</strong> in today's money${fin.irr != null ? ` (like ${(fin.irr * 100).toFixed(1)}% interest a year)` : ''}.</p>`);
+            lines.push(`<p><span data-help="planUpFront" data-help-label="Up front">Up front:</span> <strong>${dollars(fin.capex.total)}</strong> after ${dollars(fin.capex.rebates)} of rebates. It ${paybackText(fin)}, and over ${r.f.years} years it's worth <strong>${dollars(fin.npv)}</strong> in today's money${fin.irr != null ? ` (like ${(fin.irr * 100).toFixed(1)}% interest a year)` : ''}.</p>`);
         }
         const curtail = curtailNote(best);
         if (curtail) lines.push(`<p class="text-sm text-gray-700" data-curtail><strong>${esc(curtail.lead)}</strong> ${esc(curtail.text)}</p>`);
@@ -927,7 +927,7 @@
         const r = ui.results;
         const list = ranked();
         const top = list.slice(0, 15);
-        let html = `<table class="min-w-full divide-y divide-gray-200 text-sm"><thead class="bg-gray-50"><tr>${th('Solar + battery')}${th('Plan')}${th('Up front', 1)}${th('Bill next year', 1)}${th('Saves a year', 1, 'planSavesYear')}${th('Pays back', 1, 'planPaysBack')}${th(`Worth in today's money (${r.f.years} yrs)`, 1, 'planWorth')}</tr></thead><tbody class="divide-y divide-gray-200">`;
+        let html = `<table class="min-w-full divide-y divide-gray-200 text-sm"><thead class="bg-gray-50"><tr>${th('Solar + battery')}${th('Plan')}${th('Up front', 1, 'planUpFront')}${th('Bill next year', 1)}${th('Saves a year', 1, 'planSavesYear')}${th('Pays back', 1, 'planPaysBack')}${th(`Worth in today's money (${r.f.years} yrs)`, 1, 'planWorth')}</tr></thead><tbody class="divide-y divide-gray-200">`;
         const row = (x, i, note) => {
             const fin = x.fin;
             const selected = ui.selected ? (ui.selected === x) : i === 0;

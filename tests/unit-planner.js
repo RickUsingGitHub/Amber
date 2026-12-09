@@ -593,7 +593,13 @@ assert(plans.some((p) => p.config.tou && p.config.tou.free && p.config.tou.free.
     assert(fastFin.irr != null && fastFin.irr > 1, `IRR > 100% is computed instead of returning null (${(fastFin.irr * 100).toFixed(0)}%)`);
     const waitNoEsc = Amber.plannerWaitAYear(batOnlyOpt, Object.assign({}, fDef, { escalation: 0 }));
     const waitEsc5 = Amber.plannerWaitAYear(batOnlyOpt, Object.assign({}, fDef, { escalation: 5 }));
-    assert(waitEsc5.change > waitNoEsc.change + 200, `plannerWaitAYear escalates next year's savings ($${waitNoEsc.change.toFixed(0)} vs $${waitEsc5.change.toFixed(0)})`);
+    assert(waitEsc5.change > waitNoEsc.change && waitEsc5.change < 0,
+        `plannerWaitAYear honours escalation on same horizon ($${waitNoEsc.change.toFixed(0)} vs $${waitEsc5.change.toFixed(0)})`);
+    const strongSolarWait = Amber.plannerWaitAYear({ solarKw: 10, batteryKwh: 0, today: 2500, free: 2500, planOnly: 2500, solarOnly: 0, batteryBills: [{ kwh: 0, bill: 0 }] }, fDef);
+    const strongHybridWait = Amber.plannerWaitAYear({ solarKw: 10, batteryKwh: 13.5, today: 3500, free: 3500, planOnly: 3500, solarOnly: 1500, batteryBills: [{ kwh: 0, bill: 1500 }, { kwh: 13.5, bill: 0 }] }, fDef);
+    const oneYrWait = Amber.plannerWaitAYear({ solarKw: 10, batteryKwh: 0, today: 2500, free: 2500, planOnly: 2500, solarOnly: 0, batteryBills: [{ kwh: 0, bill: 0 }] }, Object.assign({}, fDef, { years: 1 }));
+    assert(strongSolarWait.change < -1000 && strongHybridWait.change < -1000 && Number.isFinite(oneYrWait.change),
+        `same-horizon wait shows clear cost for strong solar ($${strongSolarWait.change.toFixed(0)}), strong hybrid ($${strongHybridWait.change.toFixed(0)}), and handles years=1 ($${oneYrWait.change.toFixed(0)})`);
 
     // 8. Partly-cloudy 30-min slot (im0 > 0 && ex0 > 0) in runDayDp: intra-slot pairing without slope clamping.
     {
