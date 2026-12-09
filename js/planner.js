@@ -2519,7 +2519,7 @@
     Amber.PLANNER_FINANCE_DEFAULTS = {
         solarPerKw: 1150, solarFixed: 1500, stcPerKw: 280,
         batteryPerKwh: 900, batteryFixed: 1500, batteryRebatePerKwh: 255,
-        rebateStepDown: 10, hardwareDecline: 4,
+        rebateStepDown: 20, hardwareDecline: 4,
         escalation: 3, discount: 5, years: 20,
         solarDegradation: 0.5, batteryFade: 2, batteryLife: 12,
         inverterLife: 12, inverterCost: 2000
@@ -2669,10 +2669,12 @@
     }
 
     /**
-     * Install now, or wait a year? Next year the hardware is f.hardwareDecline % cheaper, the
-     * rebates are f.rebateStepDown % smaller, electricity prices have risen by f.escalation %,
-     * and a year of savings is lost. Returns the change in NPV from waiting (positive = waiting
-     * is better) and next year's up-front cost.
+     * Install now, or wait a year? Both are compared over the same f.years calendar horizon
+     * (installing now runs Years 1..f.years; waiting runs Years 2..f.years). Next year the
+     * hardware is f.hardwareDecline % cheaper, the rebates are f.rebateStepDown % smaller,
+     * electricity prices have risen by f.escalation %, and Year 1's savings are missed.
+     * Returns the change in NPV from waiting (positive = waiting is better) and next year's
+     * up-front cost.
      */
     Amber.plannerWaitAYear = function (opt, f) {
         const now = Amber.plannerFinance(opt, f);
@@ -2685,6 +2687,7 @@
             batteryBills: (opt.batteryBills || []).map((b) => ({ kwh: b.kwh, bill: b.bill * esc1 }))
         });
         const later = Object.assign({}, f, {
+            years: Math.max(0, f.years - 1),
             solarPerKw: f.solarPerKw * (1 - f.hardwareDecline / 100),
             batteryPerKwh: f.batteryPerKwh * (1 - f.hardwareDecline / 100),
             stcPerKw: f.stcPerKw * (1 - f.rebateStepDown / 100),

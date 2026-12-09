@@ -123,9 +123,14 @@ test('Solar & battery: a NEM12 household gets a best setup, its year month by mo
     await expect(page.locator('#planRecommendation')).toContainText(/usable that can charge and discharge at about \d+(\.\d)? kW/);
     await expect(page.locator('#planOptionsTable')).toContainText('cheapest with nothing new');
     // The money columns say what they count.
-    for (const heading of ['Saves a year', 'Pays back', "Worth in today's money (20 yrs)"]) {
+    for (const heading of ['Up front', 'Saves a year', 'Pays back', "Worth in today's money (20 yrs)"]) {
         await expect(page.locator('#planOptionsTable thead th', { hasText: heading }).locator('.help-btn')).toHaveCount(1);
     }
+    await expect(page.locator('#planRecommendation [data-help="planUpFront"] .help-btn')).toHaveCount(1);
+    await page.locator('#planOptionsTable thead th', { hasText: 'Up front' }).locator('.help-btn').click();
+    await expect(page.locator('#helpBubble')).toBeVisible();
+    await expect(page.locator('#helpBubble')).toContainText('STCs (often called RECs)');
+    await page.keyboard.press('Escape');
 
     // The month table: 12 months and the year.
     const monthRows = page.locator('#planDetailBody table').first().locator('tbody tr');
