@@ -4,8 +4,9 @@
     /*
      * Built-in plans to compare with, by state: default offers (DMO, VDO), market offers, free-window
      * plans and the Solar Sharer Offer, each with the date its prices are as at. The shape of a plan
-     * is in docs/ARCHITECTURE.md (Plan configs). Prices are typed in by hand from published fact
-     * sheets: update each 1 July (default offers) and when retailers change their offers.
+     * is in docs/ARCHITECTURE.md (Plan configs). ACT/NSW/QLD/SA/TAS/VIC CDR market offers and
+     * WA/NT regulated offers between each state's BEGIN/END markers are refreshed monthly by
+     * scripts/update-plans.js; default offers and other plans are typed in by hand.
      */
 
     const ALL_DAYS = [1, 2, 3, 4, 5, 6, 0];
@@ -2528,18 +2529,21 @@
             // END CDR-MANAGED NSW PLANS
         },
         NT: {
+            // BEGIN REGULATED NT PLANS (updated monthly by scripts/update-plans.js)
             'Jacana Energy (Flat)': {
-                rateType: 'flat', daily: 62.45, flat: 31.6788, feedIn: 8.86, cl: 18.9,
-                demand: { e: false }, asAt: AS_AT
+                rateType: 'flat', daily: 62.45, flat: 31.6788, feedIn: 9.33, cl: 18.9,
+                demand: { e: false }, asAt: '2026-07-01'
             },
             'Jacana Energy (TOU)': {
-                rateType: 'tou', daily: 62.45, feedIn: 8.86, cl: 18.9, clock: 'local',
+                rateType: 'tou', daily: 62.45, feedIn: 9.33, cl: 18.9, clock: 'local',
                 tou: {
                     shoulder: { rate: 25.8294, windows: [{ start: '09:00', end: '15:00', days: ALL_DAYS }] },
                     offpeak: { rate: 33.2165 }
                 },
-                demand: { e: false }, asAt: AS_AT
+                feedInWindows: [{ rate: 18.66, start: '15:00', end: '21:00', days: ALL_DAYS }],
+                demand: { e: false }, asAt: '2026-07-01'
             }
+            // END REGULATED NT PLANS
         },
         QLD: {
             'Solar Sharer Offer (Energex, TOU)': {
@@ -6016,22 +6020,34 @@
             // END CDR-MANAGED VIC PLANS
         },
         WA: {
+            // BEGIN REGULATED WA PLANS (updated monthly by scripts/update-plans.js)
             'Synergy Home Plan A1 (Flat)': {
-                rateType: 'flat', daily: 119.2419, flat: 33.2621, feedIn: 2.0, cl: 0,
+                rateType: 'flat', daily: 119.2419, flat: 33.2621, feedIn: 2, cl: 0, clock: 'local',
                 feedInWindows: [{ rate: 10, start: '15:00', end: '21:00', days: ALL_DAYS }],
-                clock: 'local',
-                demand: { e: false }, asAt: AS_AT
+                demand: { e: false }, asAt: '2026-07-01'
             },
             'Synergy Midday Saver (TOU)': {
-                rateType: 'tou', daily: 132.7806, feedIn: 2.0, cl: 0, clock: 'local',
-                feedInWindows: [{ rate: 10, start: '15:00', end: '21:00', days: ALL_DAYS }],
+                rateType: 'tou', daily: 132.7806, feedIn: 2, cl: 0, clock: 'local',
                 tou: {
                     peak: { rate: 55.3253, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
-                    shoulder: { rate: 8.8520, windows: [{ start: '09:00', end: '15:00', days: ALL_DAYS }] },
+                    shoulder: { rate: 8.852, windows: [{ start: '09:00', end: '15:00', days: ALL_DAYS }] },
                     offpeak: { rate: 24.3431 }
                 },
-                demand: { e: false }, asAt: AS_AT
+                feedInWindows: [{ rate: 10, start: '15:00', end: '21:00', days: ALL_DAYS }],
+                demand: { e: false }, asAt: '2026-07-01'
+            },
+            'Synergy EV Add On (TOU)': {
+                rateType: 'tou', daily: 132.7806, feedIn: 2, cl: 0, clock: 'local',
+                tou: {
+                    superOffpeak: { rate: 8.852, windows: [{ start: '09:00', end: '15:00', days: ALL_DAYS }] },
+                    peak: { rate: 55.3253, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
+                    shoulder: { rate: 19.9172, windows: [{ start: '23:00', end: '06:00', days: ALL_DAYS }] },
+                    offpeak: { rate: 24.3431 }
+                },
+                feedInWindows: [{ rate: 10, start: '15:00', end: '21:00', days: ALL_DAYS }],
+                demand: { e: false }, asAt: '2026-07-01'
             }
+            // END REGULATED WA PLANS
         }
     };
 
