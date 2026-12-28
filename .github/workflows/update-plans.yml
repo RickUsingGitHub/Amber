@@ -94,6 +94,8 @@ jobs:
             echo "- WA (Synergy Midday Saver): https://www.synergy.net.au/Your-home/Energy-plans/Midday-Saver"
             echo "- WA (Synergy EV Add On): https://www.synergy.net.au/Your-home/Energy-plans/Electric-Vehicle-Add-On"
             echo "- WA (Synergy DEBS): https://www.synergy.net.au/Your-home/Help-and-advice/DEBS"
+            echo "- WA (Energy Policy WA pricing): https://www.wa.gov.au/organisation/energy-policy-wa/household-electricity-pricing"
+            echo "- WA (Energy Policy WA buyback schemes): https://www.wa.gov.au/organisation/energy-policy-wa/energy-buyback-schemes"
             echo ""
             echo "Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           } > /tmp/plan-warning-issue.md
