@@ -1,9 +1,10 @@
-name: Update NEM electricity plans
+name: Update Australian electricity plans
 
 # Refreshes the CDR-managed NEM electricity plans (ACT, NSW, QLD, SA, TAS, VIC) in js/templates.js
-# from AER Energy Made Easy CDR APIs. Manual plans (DMO/VDO, generic Solar Sharer Offer benchmarks,
-# non-CDR AGL plans, ActewAGL/Aurora baseline plans, and NT/WA) live outside the BEGIN/END markers
-# and are untouched.
+# from AER Energy Made Easy CDR APIs, and runs non-fatal regulated tariff checks for NT (Jacana
+# Energy) and WA (Synergy) with a GitHub Issue alert if either scraper fails. Manual plans (DMO/VDO,
+# generic Solar Sharer Offer benchmarks, non-CDR AGL plans, and ActewAGL/Aurora baselines) live
+# outside the BEGIN/END markers and are untouched.
 on:
   schedule:
     # Monthly (2nd at 2:17 am AEST / 16:17 UTC on the 1st).
@@ -12,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: update-plans
@@ -26,8 +28,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Fetch NEM electricity plans from AER CDR
-        run: node scripts/update-plans.js --summary-file /tmp/plan-update-summary.txt
+      - name: Fetch Australian electricity plans
+        run: node scripts/update-plans.js --summary-file /tmp/plan-update-summary.txt --warnings-file /tmp/plan-update-warnings.txt
       - name: Check for plan changes
         id: diff
         run: |
@@ -62,6 +64,37 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add js/templates.js
-          git commit -m "Update NEM electricity plans" -m "$(cat /tmp/plan-update-summary.txt)"
+          git commit -m "Update Australian electricity plans" -m "$(cat /tmp/plan-update-summary.txt)"
           git pull --rebase origin main
           git push
+      - name: Notify on WA/NT scraper warnings
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -s /tmp/plan-update-warnings.txt ]; then
+            echo "No WA/NT scraper warnings."
+            exit 0
+          fi
+          TITLE="WA / NT regulated tariff scraper needs attention"
+          EXISTING=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq 'length')
+          if [ "$EXISTING" -gt 0 ]; then
+            echo "Open warning issue already exists; skipping duplicate."
+            exit 0
+          fi
+          {
+            echo "The monthly plan updater fell back to existing WA/NT templates because one or more regulated tariff pages could not be parsed cleanly."
+            echo ""
+            echo "### Warnings"
+            cat /tmp/plan-update-warnings.txt
+            echo ""
+            echo "### Official sources"
+            echo "- NT (Jacana Energy): https://www.jacanaenergy.com.au/residential/pricing"
+            echo "- WA (Synergy A1): https://www.synergy.net.au/Your-home/Energy-plans/Home-Plan-A1"
+            echo "- WA (Synergy Midday Saver): https://www.synergy.net.au/Your-home/Energy-plans/Midday-Saver"
+            echo "- WA (Synergy EV Add On): https://www.synergy.net.au/Your-home/Energy-plans/Electric-Vehicle-Add-On"
+            echo "- WA (Synergy DEBS): https://www.synergy.net.au/Your-home/Help-and-advice/DEBS"
+            echo ""
+            echo "Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > /tmp/plan-warning-issue.md
+          gh issue create --title "$TITLE" --body-file /tmp/plan-warning-issue.md

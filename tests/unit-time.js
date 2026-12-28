@@ -79,7 +79,7 @@ const clockA = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 const clockB = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 assert(clockA === clockB, 'clock parts are cached on the usage item');
 assert(clockA.hours === 17, 'cached Melbourne DST hour is 17');
-assert(Amber.APP_VERSION === '1.83', 'app version is 1.83');
+assert(Amber.APP_VERSION === '1.84', 'app version is 1.84');
 {
     // The yearly price update (each 1 July: templates.js, networks.js, Amber's charges in constants.js,
     // see REVIEW.md "Yearly maintenance") is due. This fails once the prices are 13 months old.
@@ -187,13 +187,14 @@ const aglEv = Amber.supplierTemplates.NSW['AGL Night Saver EV (Ausgrid, TOU)'];
 assert(aglEv && aglEv.tou.superOffpeak.rate === 8 && aglEv.tou.peak.rate === 58.97, 'AGL Night Saver EV Ausgrid TOU rates');
 const aglBatt = Amber.supplierTemplates.NSW['AGL Battery Rewards Plan (Ausgrid, TOU)'];
 assert(aglBatt && aglBatt.feedInWindows[0].rate === 28 && aglBatt.daily === 167.44, 'AGL Battery Rewards Plan Ausgrid TOU evening FiT');
-// Multi-state NEM catalog invariants (CDR-managed plans refresh monthly, so avoid pinning market offer prices).
+// Multi-state Australian catalog invariants (CDR-managed NEM + regulated WA/NT refresh monthly).
 {
-    const managedStates = ['ACT', 'NSW', 'QLD', 'SA', 'TAS', 'VIC'];
-    managedStates.forEach((st) => {
+    const allStates = ['ACT', 'NSW', 'NT', 'QLD', 'SA', 'TAS', 'VIC', 'WA'];
+    allStates.forEach((st) => {
         const obj = Amber.supplierTemplates[st];
         const names = Object.keys(obj || {});
-        assert(names.length >= 3, `${st} catalog has >= 3 plans (got ${names.length})`);
+        const minPlans = (st === 'NT' || st === 'WA') ? 2 : 3;
+        assert(names.length >= minPlans, `${st} catalog has >= ${minPlans} plans (got ${names.length})`);
         const badPlans = [];
         names.forEach((n) => {
             const p = obj[n];
@@ -202,6 +203,17 @@ assert(aglBatt && aglBatt.feedInWindows[0].rate === 28 && aglBatt.daily === 167.
             if (p.rateType === 'tou' && (!p.tou || !p.tou.offpeak || !(p.tou.offpeak.rate > 0))) badPlans.push(n + ':tou');
         });
         assert(badPlans.length === 0, `all ${st} plans have valid rates, demand, and asAt (${badPlans.join(', ')})`);
+        if (st === 'NT' || st === 'WA') {
+            const collisions = [];
+            for (let i = 0; i < names.length; i++) {
+                for (let j = i + 1; j < names.length; j++) {
+                    if (names[i] === names[j] || names[i].includes(names[j]) || names[j].includes(names[i])) {
+                        collisions.push(`"${names[i]}" vs "${names[j]}"`);
+                    }
+                }
+            }
+            assert(collisions.length === 0, `no ${st} plan name substring collisions (${collisions.join(', ')})`);
+        }
     });
 
     Object.keys(Amber.NETWORKS).forEach((netKey) => {

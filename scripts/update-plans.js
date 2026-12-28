@@ -3,12 +3,13 @@
 /*
  * Refreshes the CDR-managed NEM electricity plans (ACT, NSW, QLD, SA, TAS, VIC across all
  * 12 networks in js/networks.js) inside js/templates.js from the AER Energy Made Easy
- * Consumer Data Right (CDR) API. Leaves manual plans (DMO/VDO, generic Solar Sharer Offer
- * benchmarks, non-CDR AGL plans, ActewAGL/Aurora baseline plans, and NT/WA) untouched
- * outside each state's BEGIN/END markers.
+ * Consumer Data Right (CDR) API, and runs non-fatal best-effort checks against the official
+ * regulated tariff pages for NT (Jacana Energy) and WA (Synergy). Leaves manual plans (DMO/VDO,
+ * generic Solar Sharer Offer benchmarks, non-CDR AGL plans, and ActewAGL/Aurora baselines)
+ * untouched outside each state's BEGIN/END markers.
  *
  * Usage:
- *   node scripts/update-plans.js [--dry-run] [--summary-file <path>]
+ *   node scripts/update-plans.js [--dry-run] [--summary-file <path>] [--warnings-file <path>]
  */
 
 const fs = require('fs');
@@ -27,6 +28,20 @@ const MAX_LABEL_LEN = 37;
 const MAX_AUSGRID_NAME_LEN = 46;
 
 const MANAGED_STATES = ['ACT', 'NSW', 'QLD', 'SA', 'TAS', 'VIC'];
+const REGULATED_STATES = ['NT', 'WA'];
+
+const NT_PRICING_URL = 'https://www.jacanaenergy.com.au/residential/pricing';
+const WA_URLS = {
+    a1: 'https://www.synergy.net.au/Your-home/Energy-plans/Home-Plan-A1',
+    midday: 'https://www.synergy.net.au/Your-home/Energy-plans/Midday-Saver',
+    ev: 'https://www.synergy.net.au/Your-home/Energy-plans/Electric-Vehicle-Add-On',
+    debs: 'https://www.synergy.net.au/Your-home/Help-and-advice/DEBS'
+};
+
+const MONTH_INDEX = {
+    january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
+    july: 7, august: 8, september: 9, october: 10, november: 11, december: 12
+};
 
 const NETWORK_MAP = [
     { key: 'ausgrid', re: /ausgrid/i, state: 'NSW', label: 'Ausgrid', clock: 'local' },
@@ -1118,21 +1133,255 @@ function formatPlansBlock(entries) {
     return entries.map((e) => formatPlanEntry(e.name, e.plan)).join(',\n');
 }
 
-function replaceStateManagedBlock(content, state, blockText) {
+function replaceManagedRegion(content, begin, end, blockText, label) {
     const eol = content.includes('\r\n') ? '\r\n' : '\n';
-    const { begin, end } = markersForState(state);
     const beginIdx = content.indexOf(begin);
     const endIdx = content.indexOf(end);
     if (beginIdx === -1 || endIdx === -1 || endIdx <= beginIdx) {
-        throw new Error(`Could not locate BEGIN/END markers for ${state} in js/templates.js`);
+        throw new Error(`Could not locate BEGIN/END markers for ${label} in js/templates.js`);
     }
     const afterBegin = content.indexOf('\n', beginIdx);
     const beforeEndLine = content.lastIndexOf('\n', endIdx);
     if (afterBegin === -1 || beforeEndLine === -1 || beforeEndLine < afterBegin) {
-        throw new Error(`Malformed BEGIN/END markers for ${state} in js/templates.js`);
+        throw new Error(`Malformed BEGIN/END markers for ${label} in js/templates.js`);
     }
     const normalizedBlock = blockText ? blockText.replace(/\r?\n/g, eol) + eol : '';
     return content.slice(0, afterBegin + 1) + normalizedBlock + content.slice(beforeEndLine + 1);
+}
+
+function replaceStateManagedBlock(content, state, blockText) {
+    const { begin, end } = markersForState(state);
+    return replaceManagedRegion(content, begin, end, blockText, state);
+}
+
+function regulatedMarkersForState(state) {
+    return {
+        begin: `// BEGIN REGULATED ${state} PLANS (updated monthly by scripts/update-plans.js)`,
+        end: `// END REGULATED ${state} PLANS`
+    };
+}
+
+function replaceRegulatedStateBlock(content, state, blockText) {
+    const { begin, end } = regulatedMarkersForState(state);
+    return replaceManagedRegion(content, begin, end, blockText, `regulated ${state}`);
+}
+
+function stripHtml(html) {
+    return String(html || '')
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&ndash;|&#8211;/gi, '–')
+        .replace(/&mdash;|&#8212;/gi, '—')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function parseAusDate(text) {
+    const m = String(text || '').match(/(\d{1,2})\s+([A-Za-z]+)\s+(20\d\d)/);
+    if (!m) return null;
+    const day = parseInt(m[1], 10);
+    const month = MONTH_INDEX[m[2].toLowerCase()];
+    const year = parseInt(m[3], 10);
+    if (!month || day < 1 || day > 31) return null;
+    return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function extractNum(text, regex) {
+    const m = String(text || '').match(regex);
+    if (!m) return null;
+    const val = parseFloat(m[1]);
+    return Number.isFinite(val) ? round4(val) : null;
+}
+
+function inRange(val, min, max) {
+    return val != null && Number.isFinite(val) && val >= min && val <= max;
+}
+
+function parseJacanaNtHtml(html) {
+    const plain = stripHtml(html);
+    const dateMatch = plain.match(/Valid from\s+(\d{1,2}\s+[A-Za-z]+\s+20\d\d)/i);
+    const asAt = (dateMatch && parseAusDate(dateMatch[1])) || '2026-07-01';
+
+    const stdIdx = plain.search(/Standard Residential/i);
+    const touIdx = plain.search(/Time of Use/i);
+    const fitIdx = plain.search(/Solar feed-in tariffs/i);
+    if (stdIdx === -1 || touIdx === -1 || fitIdx === -1 || !(stdIdx < touIdx && touIdx < fitIdx)) {
+        return { ok: false, reason: 'missing Standard Residential / Time of Use / Solar feed-in tariffs sections' };
+    }
+
+    const stdSec = plain.slice(stdIdx, touIdx);
+    const touSec = plain.slice(touIdx, fitIdx);
+    const fitSec = plain.slice(fitIdx);
+
+    const flat = extractNum(stdSec, /Unit price\s*\(per kilowatt hour\)\s+\d+(?:\.\d+)?\s*cents\s+(\d+(?:\.\d+)?)\s*cents/i);
+    const flatDaily = extractNum(stdSec, /Fixed daily charge\s+\d+(?:\.\d+)?\s*cents\s+(\d+(?:\.\d+)?)\s*cents/i);
+    const shoulder = extractNum(touSec, /Unit price\s*\(per kilowatt hour\)\s*[-–—]\s*9am\s*[-–—]\s*3pm daily\s+\d+(?:\.\d+)?\s*cents\s+(\d+(?:\.\d+)?)\s*cents/i);
+    const offpeak = extractNum(touSec, /Unit price\s*\(per kilowatt hour\)\s*[-–—]\s*all other times\s+\d+(?:\.\d+)?\s*cents\s+(\d+(?:\.\d+)?)\s*cents/i);
+    const touDaily = extractNum(touSec, /Fixed daily charge\s+\d+(?:\.\d+)?\s*cents\s+(\d+(?:\.\d+)?)\s*cents/i);
+    const anytimeFit = extractNum(fitSec, /Anytime FiT[\s\S]{0,120}?(\d+(?:\.\d+)?)\b/i);
+    const superFit = extractNum(fitSec, /Super FiT[\s\S]{0,160}?3pm to 9pm daily\.?\s*(\d+(?:\.\d+)?)\b/i);
+
+    if (!inRange(flatDaily, 20, 400) || !inRange(touDaily, 20, 400)) {
+        return { ok: false, reason: `NT daily charge out of bounds (flat=${flatDaily}, tou=${touDaily})` };
+    }
+    if (!inRange(flat, 5, 120) || !inRange(shoulder, 5, 120) || !inRange(offpeak, 5, 120) || !(shoulder < offpeak)) {
+        return { ok: false, reason: `NT usage rates out of bounds (flat=${flat}, shoulder=${shoulder}, offpeak=${offpeak})` };
+    }
+    if (!inRange(anytimeFit, 0, 40) || !inRange(superFit, anytimeFit, 50)) {
+        return { ok: false, reason: `NT FiT out of bounds (anytime=${anytimeFit}, super=${superFit})` };
+    }
+
+    const entries = [
+        {
+            state: 'NT',
+            name: 'Jacana Energy (Flat)',
+            plan: {
+                rateType: 'flat',
+                daily: flatDaily,
+                flat,
+                feedIn: anytimeFit,
+                cl: 18.9,
+                demand: { e: false },
+                asAt
+            }
+        },
+        {
+            state: 'NT',
+            name: 'Jacana Energy (TOU)',
+            plan: {
+                rateType: 'tou',
+                daily: touDaily,
+                feedIn: anytimeFit,
+                cl: 18.9,
+                clock: 'local',
+                tou: {
+                    shoulder: { rate: shoulder, windows: [{ start: '09:00', end: '15:00', days: ALL_DAYS.slice() }] },
+                    offpeak: { rate: offpeak }
+                },
+                feedInWindows: [{ rate: superFit, start: '15:00', end: '21:00', days: ALL_DAYS.slice() }],
+                demand: { e: false },
+                asAt
+            }
+        }
+    ];
+    return { ok: true, entries };
+}
+
+function parseSynergyWaHtml(pages) {
+    if (!pages || !pages.a1Html || !pages.middayHtml || !pages.debsHtml) {
+        return { ok: false, reason: 'missing required Synergy HTML pages (a1/midday/debs)' };
+    }
+    const a1Text = stripHtml(pages.a1Html);
+    const middayText = stripHtml(pages.middayHtml);
+    const debsText = stripHtml(pages.debsHtml);
+
+    const a1Daily = extractNum(a1Text, /Supply charge\s+(\d+(?:\.\d+)?)\s*cents per day/i);
+    const a1Flat = extractNum(a1Text, /Electricity charge\s+(\d+(?:\.\d+)?)\s*cents per unit/i);
+    const a1DateM = a1Text.match(/correct as at\s+(\d{1,2}\s+[A-Za-z]+\s+20\d\d)|Effective\s+(\d{1,2}\s+[A-Za-z]+\s+20\d\d)/i);
+    const a1AsAt = (a1DateM && parseAusDate(a1DateM[1] || a1DateM[2])) || '2026-07-01';
+
+    const mdDaily = extractNum(middayText, /Supply charge\s+(\d+(?:\.\d+)?)\s*cents per day/i);
+    const mdSuper = extractNum(middayText, /Super Off Peak electricity charge\s+(\d+(?:\.\d+)?)\s*cents per unit/i);
+    const mdPeak = extractNum(middayText, /(?<!Off[- ]?)Peak electricity charge\s+(\d+(?:\.\d+)?)\s*cents per unit/i);
+    const mdOff = extractNum(middayText, /Off-?peak electricity charge\s+(\d+(?:\.\d+)?)\s*cents per unit/i);
+    const mdDateM = middayText.match(/effective at\s+(\d{1,2}\s+[A-Za-z]+\s+20\d\d)/i);
+    const mdAsAt = (mdDateM && parseAusDate(mdDateM[1])) || a1AsAt;
+
+    const debsPeak = extractNum(debsText, /between 3pm and 9pm:\s*(\d+(?:\.\d+)?)\s*cents/i);
+    const debsOff = extractNum(debsText, /before 3pm or after 9pm:\s*(\d+(?:\.\d+)?)\s*cents/i);
+
+    if (!inRange(a1Daily, 40, 400) || !inRange(a1Flat, 3, 150)) {
+        return { ok: false, reason: `WA A1 rates out of bounds (daily=${a1Daily}, flat=${a1Flat})` };
+    }
+    if (!inRange(mdDaily, 40, 400) || !inRange(mdSuper, 3, 150) || !inRange(mdOff, 3, 150) || !inRange(mdPeak, 3, 150)
+        || !(mdSuper < mdOff && mdOff < mdPeak)) {
+        return { ok: false, reason: `WA Midday Saver rates out of bounds (daily=${mdDaily}, super=${mdSuper}, off=${mdOff}, peak=${mdPeak})` };
+    }
+    if (!inRange(debsOff, 0, 40) || !inRange(debsPeak, debsOff, 40)) {
+        return { ok: false, reason: `WA DEBS rates out of bounds (off=${debsOff}, peak=${debsPeak})` };
+    }
+
+    const fitWin = [{ rate: debsPeak, start: '15:00', end: '21:00', days: ALL_DAYS.slice() }];
+    const entries = [
+        {
+            state: 'WA',
+            name: 'Synergy Home Plan A1 (Flat)',
+            plan: {
+                rateType: 'flat',
+                daily: a1Daily,
+                flat: a1Flat,
+                feedIn: debsOff,
+                cl: 0,
+                clock: 'local',
+                feedInWindows: fitWin.map((w) => Object.assign({}, w)),
+                demand: { e: false },
+                asAt: a1AsAt
+            }
+        },
+        {
+            state: 'WA',
+            name: 'Synergy Midday Saver (TOU)',
+            plan: {
+                rateType: 'tou',
+                daily: mdDaily,
+                feedIn: debsOff,
+                cl: 0,
+                clock: 'local',
+                tou: {
+                    peak: { rate: mdPeak, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS.slice() }] },
+                    shoulder: { rate: mdSuper, windows: [{ start: '09:00', end: '15:00', days: ALL_DAYS.slice() }] },
+                    offpeak: { rate: mdOff }
+                },
+                feedInWindows: fitWin.map((w) => Object.assign({}, w)),
+                demand: { e: false },
+                asAt: mdAsAt
+            }
+        }
+    ];
+
+    let evWarning = null;
+    if (pages.evHtml) {
+        const evText = stripHtml(pages.evHtml);
+        const evDaily = extractNum(evText, /Supply charge\s+(\d+(?:\.\d+)?)\s*cents per day/i);
+        const evPeak = extractNum(evText, /Standard home electricity charge\s+(\d+(?:\.\d+)?)\s*cents per unit/i);
+        const evSuper = extractNum(evText, /Super Off Peak electricity charge\s+(\d+(?:\.\d+)?)\s*cents per unit/i);
+        const evOvernight = extractNum(evText, /Overnight electricity charge\s+(\d+(?:\.\d+)?)\s*cents per unit/i);
+        const evOff = extractNum(evText, /Everyday EV off[- ]?peak electricity charge\s+(\d+(?:\.\d+)?)\s*cents per unit/i);
+        const evDateM = evText.match(/effective at\s+(\d{1,2}\s+[A-Za-z]+\s+20\d\d)/i);
+        const evAsAt = (evDateM && parseAusDate(evDateM[1])) || mdAsAt;
+
+        if (inRange(evDaily, 40, 400) && inRange(evSuper, 3, 150) && inRange(evOvernight, 3, 150)
+            && inRange(evOff, 3, 150) && inRange(evPeak, 3, 150)
+            && evSuper < evOvernight && evOvernight < evOff && evOff < evPeak) {
+            entries.push({
+                state: 'WA',
+                name: 'Synergy EV Add On (TOU)',
+                plan: {
+                    rateType: 'tou',
+                    daily: evDaily,
+                    feedIn: debsOff,
+                    cl: 0,
+                    clock: 'local',
+                    tou: {
+                        superOffpeak: { rate: evSuper, windows: [{ start: '09:00', end: '15:00', days: ALL_DAYS.slice() }] },
+                        peak: { rate: evPeak, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS.slice() }] },
+                        shoulder: { rate: evOvernight, windows: [{ start: '23:00', end: '06:00', days: ALL_DAYS.slice() }] },
+                        offpeak: { rate: evOff }
+                    },
+                    feedInWindows: fitWin.map((w) => Object.assign({}, w)),
+                    demand: { e: false },
+                    asAt: evAsAt
+                }
+            });
+        } else {
+            evWarning = `WA EV Add On rates out of bounds (daily=${evDaily}, super=${evSuper}, overnight=${evOvernight}, off=${evOff}, peak=${evPeak})`;
+        }
+    }
+
+    return { ok: true, entries, evWarning };
 }
 
 function extractManualNamesByState(templatesSource, constantsSource) {
@@ -1255,11 +1504,68 @@ function validateManagedPlans(templatesSource, constantsSource) {
         }
     }
 
+    // Also validate regulated NT and WA states (valid JS, no 24:00, valid rates/asAt, no label collisions).
+    for (const st of REGULATED_STATES) {
+        const stObj = allTemplates[st];
+        if (!stObj || typeof stObj !== 'object') {
+            errors.push(`Amber.supplierTemplates.${st} missing`);
+            continue;
+        }
+        const names = Object.keys(stObj);
+        counts[st] = names.length;
+        for (const name of names) {
+            const plan = stObj[name];
+            if (!plan || !(plan.daily >= 0) || !(plan.feedIn >= 0) || !(plan.cl >= 0) || !plan.demand || !/^\d{4}-\d{2}-\d{2}$/.test(plan.asAt || '')) {
+                errors.push(`${st}/${name} has invalid base fields or asAt`);
+            }
+            if (plan.rateType === 'flat' && !(plan.flat > 0)) errors.push(`${st}/${name} has invalid flat rate`);
+            if (plan.rateType === 'tou' && (!plan.tou || !plan.tou.offpeak || !(plan.tou.offpeak.rate > 0))) errors.push(`${st}/${name} has invalid TOU offpeak`);
+            if (plan.tou) {
+                for (const band of Object.keys(plan.tou)) {
+                    const wins = (plan.tou[band] && plan.tou[band].windows) || [];
+                    for (const w of wins) {
+                        if (w.end === '24:00' || w.start === '24:00') errors.push(`24:00 boundary in ${st}/${name} ${band}`);
+                    }
+                }
+            }
+            if (Array.isArray(plan.feedInWindows)) {
+                for (const w of plan.feedInWindows) {
+                    if (w.end === '24:00' || w.start === '24:00') errors.push(`24:00 boundary in ${st}/${name} feedInWindows`);
+                }
+            }
+        }
+        for (let i = 0; i < names.length; i++) {
+            for (let j = i + 1; j < names.length; j++) {
+                if (names[i] === names[j] || names[i].includes(names[j]) || names[j].includes(names[i])) {
+                    errors.push(`${st} label collision: "${names[i]}" vs "${names[j]}"`);
+                }
+            }
+        }
+    }
+
     return { ok: errors.length === 0, errors, counts };
 }
 
 function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchText(url) {
+    let lastErr;
+    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+        try {
+            const res = await fetch(url, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AmberCompareBot/1.0)' },
+                signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+            return await res.text();
+        } catch (err) {
+            lastErr = err;
+            if (attempt < MAX_RETRIES - 1) await sleep(1000 * Math.pow(2, attempt));
+        }
+    }
+    throw lastErr;
 }
 
 async function fetchJson(url, headers) {
@@ -1433,12 +1739,23 @@ function resolveStateCollisions(stateEntries, manualSet, state) {
     return kept;
 }
 
+function extractCurrentStatePlans(templatesSource, constantsSource, state) {
+    const ctx = { Amber: {}, console };
+    vm.createContext(ctx);
+    vm.runInContext(constantsSource, ctx, { filename: 'js/constants.js' });
+    vm.runInContext(templatesSource, ctx, { filename: 'js/templates.js' });
+    return (ctx.Amber.supplierTemplates && ctx.Amber.supplierTemplates[state]) || {};
+}
+
 function parseArgs(argv) {
-    const args = { dryRun: false, summaryFile: null };
+    const args = { dryRun: false, summaryFile: null, warningsFile: null };
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '--dry-run') args.dryRun = true;
         else if (argv[i] === '--summary-file' && argv[i + 1]) {
             args.summaryFile = argv[i + 1];
+            i += 1;
+        } else if (argv[i] === '--warnings-file' && argv[i + 1]) {
+            args.warningsFile = argv[i + 1];
             i += 1;
         }
     }
@@ -1515,18 +1832,95 @@ async function main() {
         if (diff.removed.length) summaryLines.push(`  Removed: ${diff.removed.join(', ')}`);
     }
 
+    const warnings = [];
+
+    // Non-fatal best-effort regulated tariff refresh for NT (Jacana Energy).
+    try {
+        const ntHtml = await fetchText(NT_PRICING_URL);
+        const ntRes = parseJacanaNtHtml(ntHtml);
+        if (!ntRes.ok) {
+            throw new Error(ntRes.reason);
+        }
+        const oldNt = extractCurrentStatePlans(templatesSource, constantsSource, 'NT');
+        nextSource = replaceRegulatedStateBlock(nextSource, 'NT', formatPlansBlock(ntRes.entries));
+        const ntDiff = diffPlans(oldNt, ntRes.entries);
+        totalAdded += ntDiff.added.length;
+        totalUpdated += ntDiff.updated.length;
+        totalRemoved += ntDiff.removed.length;
+        totalPlans += ntRes.entries.length;
+        summaryLines.push(`NT: ${ntRes.entries.length} plans (regulated) | +${ntDiff.added.length} ~${ntDiff.updated.length} -${ntDiff.removed.length}`);
+        if (ntDiff.added.length) summaryLines.push(`  Added: ${ntDiff.added.join(', ')}`);
+        if (ntDiff.updated.length) summaryLines.push(`  Updated: ${ntDiff.updated.join(', ')}`);
+        if (ntDiff.removed.length) summaryLines.push(`  Removed: ${ntDiff.removed.join(', ')}`);
+    } catch (err) {
+        const msg = `NT regulated tariff check failed (${NT_PRICING_URL}): ${err.message}`;
+        console.warn(`WARNING: ${msg}`);
+        warnings.push(msg);
+        summaryLines.push('NT: skipped (kept existing templates)');
+    }
+
+    // Non-fatal best-effort regulated tariff refresh for WA (Synergy).
+    try {
+        const [a1Html, middayHtml, debsHtml] = await Promise.all([
+            fetchText(WA_URLS.a1),
+            fetchText(WA_URLS.midday),
+            fetchText(WA_URLS.debs)
+        ]);
+        let evHtml = null;
+        try {
+            evHtml = await fetchText(WA_URLS.ev);
+        } catch (evErr) {
+            const msg = `WA Synergy EV Add On page fetch failed (${WA_URLS.ev}): ${evErr.message}`;
+            console.warn(`WARNING: ${msg}`);
+            warnings.push(msg);
+        }
+        const waRes = parseSynergyWaHtml({ a1Html, middayHtml, evHtml, debsHtml });
+        if (!waRes.ok) {
+            throw new Error(waRes.reason);
+        }
+        if (waRes.evWarning) {
+            const msg = `${waRes.evWarning} (${WA_URLS.ev})`;
+            console.warn(`WARNING: ${msg}`);
+            warnings.push(msg);
+        }
+        const oldWa = extractCurrentStatePlans(templatesSource, constantsSource, 'WA');
+        nextSource = replaceRegulatedStateBlock(nextSource, 'WA', formatPlansBlock(waRes.entries));
+        const waDiff = diffPlans(oldWa, waRes.entries);
+        totalAdded += waDiff.added.length;
+        totalUpdated += waDiff.updated.length;
+        totalRemoved += waDiff.removed.length;
+        totalPlans += waRes.entries.length;
+        summaryLines.push(`WA: ${waRes.entries.length} plans (regulated) | +${waDiff.added.length} ~${waDiff.updated.length} -${waDiff.removed.length}`);
+        if (waDiff.added.length) summaryLines.push(`  Added: ${waDiff.added.join(', ')}`);
+        if (waDiff.updated.length) summaryLines.push(`  Updated: ${waDiff.updated.join(', ')}`);
+        if (waDiff.removed.length) summaryLines.push(`  Removed: ${waDiff.removed.join(', ')}`);
+    } catch (err) {
+        const msg = `WA regulated tariff check failed (${WA_URLS.a1}, ${WA_URLS.midday}, ${WA_URLS.debs}): ${err.message}`;
+        console.warn(`WARNING: ${msg}`);
+        warnings.push(msg);
+        summaryLines.push('WA: skipped (kept existing templates)');
+    }
+
     const validation = validateManagedPlans(nextSource, constantsSource);
     if (!validation.ok) {
         throw new Error(`Validation failed:\n${validation.errors.join('\n')}`);
     }
 
-    const header = `NEM CDR plans: ${totalPlans} across ${MANAGED_STATES.join(', ')} (+${totalAdded} ~${totalUpdated} -${totalRemoved})`;
+    const allStates = MANAGED_STATES.concat(REGULATED_STATES).sort();
+    const header = `Australian electricity plans: ${totalPlans} across ${allStates.join(', ')} (+${totalAdded} ~${totalUpdated} -${totalRemoved})`;
     const summary = [header, ...summaryLines].join('\n');
     console.log(`\nSkipped unsupported variants: ${totalSkipped}`);
     console.log(summary);
 
     if (args.summaryFile) {
         fs.writeFileSync(args.summaryFile, summary + '\n', 'utf8');
+    }
+    if (args.warningsFile) {
+        if (warnings.length) {
+            fs.writeFileSync(args.warningsFile, warnings.join('\n') + '\n', 'utf8');
+        } else if (fs.existsSync(args.warningsFile)) {
+            fs.unlinkSync(args.warningsFile);
+        }
     }
 
     const anyChanges = totalAdded || totalUpdated || totalRemoved;
@@ -1543,8 +1937,10 @@ async function main() {
 module.exports = {
     RETAILERS,
     MANAGED_STATES,
+    REGULATED_STATES,
     NETWORK_MAP,
     markersForState,
+    regulatedMarkersForState,
     matchNetworks,
     cleanName,
     normStart,
@@ -1555,6 +1951,11 @@ module.exports = {
     formatPlanEntry,
     formatPlansBlock,
     replaceStateManagedBlock,
+    replaceRegulatedStateBlock,
+    stripHtml,
+    parseAusDate,
+    parseJacanaNtHtml,
+    parseSynergyWaHtml,
     validateManagedPlans
 };
 

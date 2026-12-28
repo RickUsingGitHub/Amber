@@ -4,7 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const {
     MANAGED_STATES,
+    REGULATED_STATES,
     markersForState,
+    regulatedMarkersForState,
     matchNetworks,
     cleanName,
     normStart,
@@ -14,6 +16,11 @@ const {
     mergeVariants,
     formatPlanEntry,
     replaceStateManagedBlock,
+    replaceRegulatedStateBlock,
+    stripHtml,
+    parseAusDate,
+    parseJacanaNtHtml,
+    parseSynergyWaHtml,
     validateManagedPlans
 } = require('../scripts/update-plans.js');
 
@@ -359,12 +366,62 @@ const replaced = replaceStateManagedBlock(sample, 'NSW', formatted);
 assert(replaced.includes("'Manual (Ausgrid, Flat)'") && !replaced.includes("'Old (Ausgrid, Flat)'") && replaced.includes("'TestCo Plan (Ausgrid, Flat)'"),
     'replaceStateManagedBlock preserves manual plans and replaces only managed section');
 
-// ---- Validate live js/templates.js across all managed states ----
+// ---- NT & WA regulated HTML helpers ----
+assert(stripHtml('<style>.a{}</style><p>Hello&nbsp;&amp;&nbsp;World</p><script>x()</script>') === 'Hello & World',
+    'stripHtml strips script/style/tags and decodes entities');
+assert(parseAusDate('effective at 1 July 2026') === '2026-07-01' && parseAusDate('no date here') === null,
+    'parseAusDate converts Australian dates to ISO');
+
+const ntSampleHtml = `
+  <h2>Electricity tariffs – Residential</h2><p>Valid from 1 July 2026 to 30 June 2027.</p>
+  <h3>Standard Residential</h3>
+  <table><tr><td>Unit price (per kilowatt hour)</td><td>28.7989 cents</td><td>31.6788 cents</td></tr>
+  <tr><td>Fixed daily charge</td><td>56.77272 cents</td><td>62.45 cents</td></tr></table>
+  <h3>Time of Use</h3>
+  <table><tr><td>Unit price (per kilowatt hour) – 9am-3pm daily</td><td>23.48127 cents</td><td>25.8294 cents</td></tr>
+  <tr><td>Unit price (per kilowatt hour) – all other times</td><td>30.19681 cents</td><td>33.2165 cents</td></tr>
+  <tr><td>Fixed daily charge</td><td>56.77272 cents</td><td>62.45 cents</td></tr></table>
+  <h3>Solar feed-in tariffs</h3>
+  <table><tr><td>Anytime FiT The standard FiT for customers with rooftop solar.</td><td>9.33</td></tr>
+  <tr><td>Super FiT Applied automatically from 3pm to 9pm daily.</td><td>18.66</td></tr></table>
+`;
+const ntParsed = parseJacanaNtHtml(ntSampleHtml);
+assert(ntParsed.ok && ntParsed.entries.length === 2
+    && ntParsed.entries[0].plan.daily === 62.45 && ntParsed.entries[0].plan.flat === 31.6788 && ntParsed.entries[0].plan.feedIn === 9.33
+    && ntParsed.entries[1].plan.tou.shoulder.rate === 25.8294 && ntParsed.entries[1].plan.tou.offpeak.rate === 33.2165
+    && ntParsed.entries[1].plan.feedInWindows[0].rate === 18.66 && ntParsed.entries[1].plan.asAt === '2026-07-01',
+    'parseJacanaNtHtml parses inc-GST NT rates, anytime FiT, and Super FiT');
+assert(!parseJacanaNtHtml('<html><body>Redesigned page</body></html>').ok,
+    'parseJacanaNtHtml rejects missing sections');
+assert(!parseJacanaNtHtml(ntSampleHtml.replace('31.6788 cents', '999.99 cents')).ok,
+    'parseJacanaNtHtml rejects out-of-bounds usage rate');
+
+const waA1Html = '<p>Supply charge 119.2419 cents per day</p><p>Electricity charge 33.2621 cents per unit</p><p>correct as at 1 July 2026</p>';
+const waMiddayHtml = '<p>effective at 1 July 2026</p><p>Supply charge 132.7806 cents per day</p><p>Everyday Super Off Peak electricity charge 8.8520 cents per unit</p><p>Peak electricity charge 55.3253 cents per unit</p><p>Everyday Off-peak electricity charge 24.3431 cents per unit</p>';
+const waEvHtml = '<p>effective at 1 July 2026</p><p>Supply charge 132.7806 cents per day</p><p>Standard home electricity charge 55.3253 cents per unit</p><p>Super Off Peak electricity charge 8.8520 cents per unit</p><p>Overnight electricity charge 19.9172 cents per unit</p><p>Everyday EV off peak electricity charge 24.3431 cents per unit</p>';
+const waDebsHtml = '<p>between 3pm and 9pm: 10 cents^ per unit before 3pm or after 9pm: 2 cents^ per unit</p>';
+const waParsed = parseSynergyWaHtml({ a1Html: waA1Html, middayHtml: waMiddayHtml, evHtml: waEvHtml, debsHtml: waDebsHtml });
+assert(waParsed.ok && !waParsed.evWarning && waParsed.entries.length === 3
+    && waParsed.entries[0].plan.flat === 33.2621 && waParsed.entries[0].plan.feedIn === 2 && waParsed.entries[0].plan.feedInWindows[0].rate === 10
+    && waParsed.entries[1].plan.tou.shoulder.rate === 8.852 && waParsed.entries[1].plan.tou.peak.rate === 55.3253
+    && waParsed.entries[2].name === 'Synergy EV Add On (TOU)' && waParsed.entries[2].plan.tou.shoulder.rate === 19.9172,
+    'parseSynergyWaHtml parses A1, Midday Saver, EV Add On, and DEBS');
+assert(!parseSynergyWaHtml({ a1Html: waA1Html, middayHtml: waMiddayHtml.replace('8.8520', '90.0000'), evHtml: null, debsHtml: waDebsHtml }).ok,
+    'parseSynergyWaHtml rejects Midday Saver when superOffpeak >= offpeak');
+
+const regMarkers = regulatedMarkersForState('NT');
+const regSample = `NT: {\n            ${regMarkers.begin}\n            'Old NT': { rateType: 'flat' }\n            ${regMarkers.end}\n        }`;
+const regReplaced = replaceRegulatedStateBlock(regSample, 'NT', formatted);
+assert(!regReplaced.includes("'Old NT'") && regReplaced.includes("'TestCo Plan (Ausgrid, Flat)'"),
+    'replaceRegulatedStateBlock replaces only regulated marker region');
+
+// ---- Validate live js/templates.js across all 8 states ----
 const templatesSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'templates.js'), 'utf8');
 const constantsSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'constants.js'), 'utf8');
 const val = validateManagedPlans(templatesSrc, constantsSrc);
-assert(val.ok && MANAGED_STATES.every((s) => val.counts[s] > 0),
-    `validateManagedPlans passes across all 6 states (${JSON.stringify(val.counts)}${val.errors.length ? ': ' + val.errors.join('; ') : ''})`);
+const allEight = MANAGED_STATES.concat(REGULATED_STATES);
+assert(val.ok && allEight.every((s) => val.counts[s] > 0),
+    `validateManagedPlans passes across all 8 states (${JSON.stringify(val.counts)}${val.errors.length ? ': ' + val.errors.join('; ') : ''})`);
 
 if (failed) {
     console.error(`\n${failed} assertion(s) failed`);
