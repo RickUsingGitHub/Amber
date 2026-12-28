@@ -69,8 +69,10 @@
         if (!req || req.method !== 'GET') return;
         const url = new URL(req.url);
         if (url.origin !== root.location.origin) return;
-        // Weekly price updates overwrite current-month JSON without bumping VERSION, so revalidate online.
-        const netReq = url.pathname.includes('/data/prices/') ? new Request(req.url, { cache: 'no-cache' }) : req;
+        // Weekly price updates and monthly plan updates overwrite files without bumping VERSION, so revalidate online.
+        const netReq = (url.pathname.includes('/data/prices/') || url.pathname.endsWith('/js/templates.js'))
+            ? new Request(req.url, { cache: 'no-cache' })
+            : req;
         event.respondWith(
             fetch(netReq).then((res) => {
                 if (res && res.status === 200 && res.type === 'basic') {

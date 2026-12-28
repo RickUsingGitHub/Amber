@@ -41,10 +41,58 @@ function channels(items) {
 }
 
 const nsw = Amber.supplierTemplates.NSW;
-const solarMax = nsw['CovaU SolarMax (Ausgrid, TOU)'];
+const ALL_DAYS = [1, 2, 3, 4, 5, 6, 0];
 const sso = nsw['Solar Sharer Offer (Ausgrid, TOU)'];
-const four = nsw['GloBird Four4Free (Ausgrid, TOU)'];
-const ovo = nsw['OVO The Free 4 Plan (Ausgrid, TOU)'];
+// Pinned fixtures so monthly CDR market offer updates do not break exact arithmetic checks.
+const solarMax = {
+    rateType: 'tou', daily: 152.00, feedIn: 5.0, cl: 28.02, clock: 'local',
+    tou: {
+        free: { rate: 0, capKwh: 50, windows: [{ start: '11:00', end: '14:00', days: ALL_DAYS }] },
+        superOffpeak: { rate: 16.50, windows: [{ start: '00:00', end: '06:00', days: ALL_DAYS }] },
+        peak: { rate: 61.39, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS }] },
+        offpeak: { rate: 28.02 }
+    },
+    feedInWindows: [{ rate: 15.0, start: '18:00', end: '21:00', days: ALL_DAYS, capKwh: 30, overRate: 5.0 }],
+    demand: { e: false }
+};
+const four = {
+    rateType: 'tou', daily: 198.00, feedIn: 0, cl: 28.60, clock: 'local',
+    tou: {
+        free: { rate: 0, capKwh: 30, windows: [{ start: '11:00', end: '15:00', days: ALL_DAYS }] },
+        peak: { rate: 56.10, windows: [{ start: '16:00', end: '23:00', days: ALL_DAYS }] },
+        shoulder: {
+            rate: 37.40,
+            windows: [
+                { start: '15:00', end: '16:00', days: ALL_DAYS },
+                { start: '23:00', end: '11:00', days: ALL_DAYS }
+            ]
+        },
+        offpeak: { rate: 22.00 }
+    },
+    feedInWindows: [{ rate: 8.0, start: '16:00', end: '23:00', days: ALL_DAYS, capKwh: 30, overRate: 5.0 }],
+    demand: { e: false }
+};
+const ovo = {
+    rateType: 'tou', daily: 206.29, feedIn: 1.0, cl: 19.30, clock: 'local',
+    tou: {
+        free: { rate: 0, windows: [{ start: '11:00', end: '15:00', days: ALL_DAYS }] },
+        peak: { rate: 63.21, windows: [{ start: '15:00', end: '21:00', days: ALL_DAYS, months: [11, 12, 1, 2, 3, 6, 7, 8] }] },
+        offpeak: { rate: 25.23 }
+    },
+    demand: { e: false }
+};
+const liveFreeAusgrid = Object.keys(nsw).filter((n) => /ausgrid/i.test(n) && n !== 'Solar Sharer Offer (Ausgrid, TOU)' && Amber.planHasFreeWindow(nsw[n]));
+assert(liveFreeAusgrid.length >= 2, `>= 2 live non-SSO Ausgrid free-window templates (got ${liveFreeAusgrid.length})`);
+{
+    const probe = channels(dayData('2026-10-14', { '12:00': 4, '19:00': 6 }, { '19:00': 2, '22:00': 3 }));
+    liveFreeAusgrid.forEach((name) => {
+        const cfg = nsw[name];
+        Amber.calculateOtherSupplierCosts(probe, cfg, 'NSW');
+        assert(Number.isFinite(probe.E1.totalOtherCost) && Number.isFinite(probe.B1.totalOtherCost), `live free plan finite totals: ${name}`);
+        const reLive = Amber.redispatchForPlan(probe, cfg, 'NSW', { budgetKwh: 10, rte: 90, windowKw: 10, exportKw: 5 });
+        assert(reLive && Number.isFinite(reLive.channels.E1.totalKWh) && Number.isFinite(reLive.channels.B1.totalKWh), `live free plan redispatches: ${name}`);
+    });
+}
 
 // ---- Period lookup ----
 const at = (local, dateStr) => ({

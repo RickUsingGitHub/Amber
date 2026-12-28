@@ -59,10 +59,16 @@ test.describe('Battery re-scheduling estimate', () => {
         await page.waitForSelector('#batteryShiftSection:not(.hidden)');
         await expect(page.locator('#freePowerEmpty')).toBeHidden();
         const table = page.locator('#batteryShiftTable');
-        await expect(table).toContainText('CovaU SolarMax');
-        await expect(table).toContainText('GloBird Four4Free');
-        await expect(table).toContainText('OVO The Free 4 Plan');
         await expect(table).toContainText('Solar Sharer Offer');
+        const freeNames = await page.evaluate(() => {
+            const nsw = Amber.supplierTemplates.NSW;
+            return Object.keys(nsw)
+                .filter((n) => /ausgrid/i.test(n) && n !== 'Solar Sharer Offer (Ausgrid, TOU)' && Amber.planHasFreeWindow(nsw[n]))
+                .map((n) => Amber.planListLabel(n, 'Ausgrid').replace(/\s*\(TOU\)\s*$/, '').trim());
+        });
+        expect(freeNames.length).toBeGreaterThanOrEqual(2);
+        await expect(table).toContainText(freeNames[0]);
+        await expect(table).toContainText(freeNames[1]);
         await expect(table).toContainText('Move 20 kWh a day');
         await expect(table).toContainText('1 whole month');
         await expect(page.locator('#batteryShiftMonthly')).toContainText('Total');
@@ -80,13 +86,23 @@ test.describe('Battery re-scheduling estimate', () => {
 
     test('free window, EV rate and capped feed-in survive the plan form', async ({ page }) => {
         await page.selectOption('#stateSelector', 'NSW');
-        await page.selectOption('#planSelector', 'CovaU SolarMax (Ausgrid, TOU)');
+        const richPlan = await page.evaluate(() => {
+            const nsw = Amber.supplierTemplates.NSW;
+            const match = Object.keys(nsw).find((n) => {
+                const p = nsw[n];
+                return /ausgrid/i.test(n) && p && p.tou && p.tou.free && p.tou.free.capKwh && p.tou.superOffpeak
+                    && Array.isArray(p.feedInWindows) && p.feedInWindows[0] && p.feedInWindows[0].capKwh;
+            });
+            return match ? { name: match, cfg: nsw[match] } : null;
+        });
+        expect(richPlan).not.toBeNull();
+        await page.selectOption('#planSelector', richPlan.name);
         if (await page.locator('#ratesDetails').isHidden()) await page.click('#ratesDetailsToggle');
-        await expect(page.locator('#tou_free_cap')).toHaveValue('50');
-        await expect(page.locator('#tou_free_windows_container .tou-start')).toHaveValue('11:00');
-        await expect(page.locator('#tou_superOffpeak_rate')).toHaveValue('16.5');
-        await expect(page.locator('#feedInWindowsContainer .tou-cap')).toHaveValue('30');
-        await expect(page.locator('#feedInWindowsContainer .tou-over-rate')).toHaveValue('5');
+        await expect(page.locator('#tou_free_cap')).toHaveValue(String(richPlan.cfg.tou.free.capKwh));
+        await expect(page.locator('#tou_free_windows_container .tou-start').first()).toHaveValue(richPlan.cfg.tou.free.windows[0].start);
+        await expect(page.locator('#tou_superOffpeak_rate')).toHaveValue(String(richPlan.cfg.tou.superOffpeak.rate));
+        await expect(page.locator('#feedInWindowsContainer .tou-cap').first()).toHaveValue(String(richPlan.cfg.feedInWindows[0].capKwh));
+        await expect(page.locator('#feedInWindowsContainer .tou-over-rate').first()).toHaveValue(String(richPlan.cfg.feedInWindows[0].overRate));
 
         await page.selectOption('#planSelector', 'Solar Sharer Offer (Ausgrid, TOU)');
         await expect(page.locator('#tou_free_cap')).toHaveValue('24');

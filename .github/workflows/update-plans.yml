@@ -1,0 +1,66 @@
+name: Update NSW Ausgrid electricity plans
+
+# Refreshes the CDR-managed NSW Ausgrid plans in js/templates.js from AER Energy Made Easy CDR APIs.
+# Manual plans (DMO/VDO, Endeavour/Essential Energy, other states, generic Solar Sharer Offer
+# benchmarks, and non-CDR AGL plans) live outside the BEGIN/END markers and are untouched.
+on:
+  schedule:
+    # Monthly (2nd at 2:17 am AEST / 16:17 UTC on the 1st).
+    - cron: '17 16 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-plans
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Fetch NSW Ausgrid plans from AER CDR
+        run: node scripts/update-plans.js --summary-file /tmp/plan-update-summary.txt
+      - name: Check for plan changes
+        id: diff
+        run: |
+          if [ -z "$(git status --porcelain -- js/templates.js)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No plan changes."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install dependencies
+        if: steps.diff.outputs.changed == 'true'
+        run: npm ci
+      - name: Lint
+        if: steps.diff.outputs.changed == 'true'
+        run: npm run lint
+      - name: Install Chromium
+        if: steps.diff.outputs.changed == 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Run tests
+        if: steps.diff.outputs.changed == 'true'
+        run: npm test -- --workers=2
+      - name: Upload test results on failure
+        if: failure() && steps.diff.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: test-results/
+          if-no-files-found: ignore
+      - name: Commit changes
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add js/templates.js
+          git commit -m "Update NSW Ausgrid electricity plans" -m "$(cat /tmp/plan-update-summary.txt)"
+          git pull --rebase origin main
+          git push
