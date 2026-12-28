@@ -21,6 +21,7 @@ const {
     parseAusDate,
     parseJacanaNtHtml,
     parseSynergyWaHtml,
+    parseWaGovDriftHtml,
     validateManagedPlans
 } = require('../scripts/update-plans.js');
 
@@ -408,6 +409,31 @@ assert(waParsed.ok && !waParsed.evWarning && waParsed.entries.length === 3
     'parseSynergyWaHtml parses A1, Midday Saver, EV Add On, and DEBS');
 assert(!parseSynergyWaHtml({ a1Html: waA1Html, middayHtml: waMiddayHtml.replace('8.8520', '90.0000'), evHtml: null, debsHtml: waDebsHtml }).ok,
     'parseSynergyWaHtml rejects Midday Saver when superOffpeak >= offpeak');
+
+const waGovPricingHtml = `
+  <p>All prices below are current as of 1 July 2026.</p>
+  <h4>Residential electricity tariff: A1 and A2</h4>
+  <table>
+    <tr><td>Supply charge - per day</td><td>$1.1605</td><td>$1.1924</td></tr>
+    <tr><td>Electricity charge - cents per unit</td><td>32.3719</td><td>33.2621</td></tr>
+  </table>
+  <h4>Residential hot water heading tariff (existing customers only): B1</h4>
+`;
+const waGovDebsHtml = `
+  <p>DEBS rates for Synergy customers as of 1 July 2024:
+  Peak-rates: Electricity exported between 3pm to 9pm earns 10 cents per kilowatt-hour (kWh);
+  Off-peak rates: Electricity exported between 9pm and 3pm earns 2 cents per kilowatt-hour (kWh).
+  DEBS rates for most Horizon Power customers as of 1 July 2024: Peak-rates: 10 cents</p>
+`;
+const waGovParsed = parseWaGovDriftHtml({ pricingHtml: waGovPricingHtml, debsHtml: waGovDebsHtml });
+assert(waGovParsed.ok && waGovParsed.asAt === '2026-07-01'
+    && near(waGovParsed.daily, 119.24) && near(waGovParsed.flat, 33.2621)
+    && near(waGovParsed.debsPeak, 10) && near(waGovParsed.debsOff, 2),
+    'parseWaGovDriftHtml parses Energy Policy WA A1 and Synergy DEBS rates');
+assert(!parseWaGovDriftHtml({ pricingHtml: '<p>Changed layout</p>', debsHtml: waGovDebsHtml }).ok,
+    'parseWaGovDriftHtml rejects missing A1/A2 section');
+assert(!parseWaGovDriftHtml({ pricingHtml: waGovPricingHtml.replace('33.2621', '999.99'), debsHtml: waGovDebsHtml }).ok,
+    'parseWaGovDriftHtml rejects out-of-bounds A1 usage rate');
 
 const regMarkers = regulatedMarkersForState('NT');
 const regSample = `NT: {\n            ${regMarkers.begin}\n            'Old NT': { rateType: 'flat' }\n            ${regMarkers.end}\n        }`;

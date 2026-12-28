@@ -37,6 +37,10 @@ const WA_URLS = {
     ev: 'https://www.synergy.net.au/Your-home/Energy-plans/Electric-Vehicle-Add-On',
     debs: 'https://www.synergy.net.au/Your-home/Help-and-advice/DEBS'
 };
+const WA_GOV_URLS = {
+    pricing: 'https://www.wa.gov.au/organisation/energy-policy-wa/household-electricity-pricing',
+    debs: 'https://www.wa.gov.au/organisation/energy-policy-wa/energy-buyback-schemes'
+};
 
 const MONTH_INDEX = {
     january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
@@ -1384,6 +1388,43 @@ function parseSynergyWaHtml(pages) {
     return { ok: true, entries, evWarning };
 }
 
+function parseWaGovDriftHtml(pages) {
+    if (!pages || !pages.pricingHtml || !pages.debsHtml) {
+        return { ok: false, reason: 'missing required wa.gov.au HTML pages (pricing/debs)' };
+    }
+    const pricingText = stripHtml(pages.pricingHtml);
+    const asAtM = pricingText.match(/current as of\s+(\d{1,2}\s+[A-Za-z]+\s+20\d\d)/i);
+    const asAt = asAtM ? parseAusDate(asAtM[1]) : null;
+
+    const a1Start = pricingText.search(/Residential electricity tariff:\s*A1 and A2/i);
+    const a1End = pricingText.search(/Residential hot water/i);
+    if (!asAt || a1Start === -1 || a1End === -1 || a1End <= a1Start) {
+        return { ok: false, reason: 'missing effective date or A1/A2 section on wa.gov.au pricing page' };
+    }
+    const a1Sec = pricingText.slice(a1Start, a1End);
+    const dailyDollars = extractNum(a1Sec, /Supply charge\s*[-–—]\s*per day\s+\$\d+(?:\.\d+)?\s+\$(\d+(?:\.\d+)?)/i);
+    const daily = dailyDollars != null ? round4(dailyDollars * 100) : null;
+    const flat = extractNum(a1Sec, /Electricity charge\s*[-–—]\s*cents per unit\s+\d+(?:\.\d+)?\s+(\d+(?:\.\d+)?)/i);
+
+    const debsText = stripHtml(pages.debsHtml);
+    const synStart = debsText.search(/DEBS rates for Synergy customers/i);
+    const hpIdx = synStart >= 0 ? debsText.slice(synStart).search(/Horizon Power/i) : -1;
+    if (synStart === -1 || hpIdx === -1) {
+        return { ok: false, reason: 'missing Synergy DEBS section on wa.gov.au buyback page' };
+    }
+    const synSec = debsText.slice(synStart, synStart + hpIdx);
+    const debsPeak = extractNum(synSec, /Peak[- ]?rates:[\s\S]{0,80}?(\d+(?:\.\d+)?)\s*cents/i);
+    const debsOff = extractNum(synSec, /Off[- ]?peak rates:[\s\S]{0,80}?(\d+(?:\.\d+)?)\s*cents/i);
+
+    if (!inRange(daily, 40, 400) || !inRange(flat, 3, 150)) {
+        return { ok: false, reason: `wa.gov.au A1 rates out of bounds (daily=${daily}, flat=${flat})` };
+    }
+    if (!inRange(debsOff, 0, 40) || !inRange(debsPeak, debsOff, 40)) {
+        return { ok: false, reason: `wa.gov.au DEBS rates out of bounds (off=${debsOff}, peak=${debsPeak})` };
+    }
+    return { ok: true, asAt, daily, flat, debsPeak, debsOff };
+}
+
 function extractManualNamesByState(templatesSource, constantsSource) {
     let stripped = templatesSource;
     for (const st of MANAGED_STATES) {
@@ -1895,10 +1936,41 @@ async function main() {
         if (waDiff.updated.length) summaryLines.push(`  Updated: ${waDiff.updated.join(', ')}`);
         if (waDiff.removed.length) summaryLines.push(`  Removed: ${waDiff.removed.join(', ')}`);
     } catch (err) {
-        const msg = `WA regulated tariff check failed (${WA_URLS.a1}, ${WA_URLS.midday}, ${WA_URLS.debs}): ${err.message}`;
-        console.warn(`WARNING: ${msg}`);
-        warnings.push(msg);
-        summaryLines.push('WA: skipped (kept existing templates)');
+        const oldWa = extractCurrentStatePlans(templatesSource, constantsSource, 'WA');
+        const existing = oldWa['Synergy Home Plan A1 (Flat)'];
+        try {
+            const [pricingHtml, debsHtml] = await Promise.all([
+                fetchText(WA_GOV_URLS.pricing),
+                fetchText(WA_GOV_URLS.debs)
+            ]);
+            const gov = parseWaGovDriftHtml({ pricingHtml, debsHtml });
+            if (!gov.ok) throw new Error(gov.reason);
+            if (!existing) throw new Error('missing existing Synergy Home Plan A1 (Flat) template');
+
+            const sameDate = existing.asAt === gov.asAt;
+            const sameDaily = Math.abs(existing.daily - gov.daily) <= 0.02;
+            const sameFlat = Math.abs(existing.flat - gov.flat) <= 0.01;
+            const sameDebsOff = Math.abs(existing.feedIn - gov.debsOff) <= 0.01;
+            const sameDebsPeak = Array.isArray(existing.feedInWindows) && existing.feedInWindows[0]
+                && Math.abs(existing.feedInWindows[0].rate - gov.debsPeak) <= 0.01;
+
+            if (sameDate && sameDaily && sameFlat && sameDebsOff && sameDebsPeak) {
+                console.log(`WA: verified unchanged via wa.gov.au (as at ${gov.asAt}; synergy.net.au returned ${err.message})`);
+                const count = Object.keys(oldWa).length;
+                totalPlans += count;
+                summaryLines.push(`WA: ${count} plans (verified unchanged via wa.gov.au as at ${gov.asAt}) | +0 ~0 -0`);
+            } else {
+                const msg = `WA regulated tariffs changed on wa.gov.au (as at ${gov.asAt}: A1 daily=${gov.daily}c, flat=${gov.flat}c, DEBS=${gov.debsPeak}c/${gov.debsOff}c vs templates.js as at ${existing.asAt}: daily=${existing.daily}c, flat=${existing.flat}c). Run "node scripts/update-plans.js" locally from an Australian IP to refresh Synergy A1, Midday Saver, EV Add On, and DEBS.`;
+                console.warn(`WARNING: ${msg}`);
+                warnings.push(msg);
+                summaryLines.push('WA: drift detected via wa.gov.au (kept existing templates; issue alert queued)');
+            }
+        } catch (govErr) {
+            const msg = `WA regulated tariff check failed (${WA_URLS.a1}, ${WA_URLS.midday}, ${WA_URLS.debs}): ${err.message}; wa.gov.au fallback failed (${WA_GOV_URLS.pricing}, ${WA_GOV_URLS.debs}): ${govErr.message}`;
+            console.warn(`WARNING: ${msg}`);
+            warnings.push(msg);
+            summaryLines.push('WA: skipped (kept existing templates)');
+        }
     }
 
     const validation = validateManagedPlans(nextSource, constantsSource);
@@ -1956,6 +2028,7 @@ module.exports = {
     parseAusDate,
     parseJacanaNtHtml,
     parseSynergyWaHtml,
+    parseWaGovDriftHtml,
     validateManagedPlans
 };
 
