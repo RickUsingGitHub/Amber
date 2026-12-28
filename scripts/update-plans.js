@@ -1,10 +1,11 @@
 'use strict';
 
 /*
- * Refreshes the CDR-managed NSW Ausgrid electricity plans inside js/templates.js from the
- * AER Energy Made Easy Consumer Data Right (CDR) API. Leaves manual plans (DMO/VDO, Endeavour,
- * Essential Energy, other states, generic Solar Sharer Offer benchmarks, and non-CDR AGL plans)
- * untouched outside the BEGIN/END markers.
+ * Refreshes the CDR-managed NEM electricity plans (ACT, NSW, QLD, SA, TAS, VIC across all
+ * 12 networks in js/networks.js) inside js/templates.js from the AER Energy Made Easy
+ * Consumer Data Right (CDR) API. Leaves manual plans (DMO/VDO, generic Solar Sharer Offer
+ * benchmarks, non-CDR AGL plans, ActewAGL/Aurora baseline plans, and NT/WA) untouched
+ * outside each state's BEGIN/END markers.
  *
  * Usage:
  *   node scripts/update-plans.js [--dry-run] [--summary-file <path>]
@@ -18,14 +19,29 @@ const ROOT = path.join(__dirname, '..');
 const TEMPLATES_PATH = path.join(ROOT, 'js', 'templates.js');
 const CONSTANTS_PATH = path.join(ROOT, 'js', 'constants.js');
 
-const BEGIN_MARKER = '// BEGIN CDR-MANAGED AUSGRID PLANS (updated monthly by scripts/update-plans.js)';
-const END_MARKER = '// END CDR-MANAGED AUSGRID PLANS';
-
 const CDR_BASE = 'https://cdr.energymadeeasy.gov.au';
 const FETCH_TIMEOUT_MS = 25000;
-const DETAIL_CONCURRENCY = 6;
+const DETAIL_CONCURRENCY = 16;
 const MAX_RETRIES = 3;
-const MAX_NAME_LEN = 46;
+const MAX_LABEL_LEN = 37;
+const MAX_AUSGRID_NAME_LEN = 46;
+
+const MANAGED_STATES = ['ACT', 'NSW', 'QLD', 'SA', 'TAS', 'VIC'];
+
+const NETWORK_MAP = [
+    { key: 'ausgrid', re: /ausgrid/i, state: 'NSW', label: 'Ausgrid', clock: 'local' },
+    { key: 'endeavour', re: /endeavour/i, state: 'NSW', label: 'Endeavour', clock: 'local' },
+    { key: 'essential', re: /^essential energy(?:\s+standard)?$/i, state: 'NSW', label: 'Essential Energy', clock: 'local' },
+    { key: 'energex', re: /energex/i, state: 'QLD', label: 'Energex', clock: 'local' },
+    { key: 'sapn', re: /sa power|sapn/i, state: 'SA', label: 'SA Power Networks', clock: 'local' },
+    { key: 'tasnetworks', re: /tasnetworks|tas networks/i, state: 'TAS', label: 'TasNetworks', clock: 'nem' },
+    { key: 'evoenergy', re: /evoenergy/i, state: 'ACT', label: 'Evoenergy', clock: 'local' },
+    { key: 'ausnet', re: /ausnet/i, state: 'VIC', label: 'AusNet Services', clock: 'local' },
+    { key: 'citipower', re: /citipower/i, state: 'VIC', label: 'CitiPower', clock: 'local' },
+    { key: 'jemena', re: /jemena/i, state: 'VIC', label: 'Jemena', clock: 'local' },
+    { key: 'powercor', re: /powercor/i, state: 'VIC', label: 'Powercor', clock: 'local' },
+    { key: 'united energy', re: /united energy/i, state: 'VIC', label: 'United Energy', clock: 'local' }
+];
 
 const ALL_DAYS = [1, 2, 3, 4, 5, 6, 0];
 const WEEKDAYS = [1, 2, 3, 4, 5];
@@ -45,12 +61,16 @@ const RETAILERS = [
     { slug: 'powershop', company: 'Powershop' },
     { slug: 'kogan', company: 'Kogan' },
     { slug: 'flipped', company: 'Flipped Energy' },
-    { slug: 'gee-energy', company: 'GEE Energy' }
+    { slug: 'gee-energy', company: 'GEE Energy' },
+    { slug: 'actewagl', company: 'ActewAGL', includeStanding: true },
+    { slug: 'aurora', company: 'Aurora', includeStanding: true, includeRegulated: true },
+    { slug: '1st-energy', company: '1st Energy', includeStandingInTas: true },
+    { slug: 'energy-locals', company: 'Energy Locals' }
 ];
 
 const EXCLUDE_NAME = /aff var|-obs-|affinity|3rd party|bp fuel|velocity|westpac|wholesale|wholesave|ezi market|set and forget|transitional|vpp|demand|evmax|easyev|move cust|retention|winback|staff|employee|friend|referral|new to |exclusive|special|campaign|qantas|bcna|movie perks|nrma|perks plus/i;
 const AGL_EXCLUDE_NAME = /3rd party|bp fuel|velocity|westpac|new to agl|value saver/i;
-const PROMO_DEDUP_RE = /bcna|qantas|nrma|perks|movie|partner|rewards|movers|solar boost/i;
+const PROMO_DEDUP_RE = /bcna|qantas|nrma|perks|movie|partner|rewards|movers|solar boost|wildlife|rotary|taronga/i;
 
 const GLOBIRD_NAME_MAP = {
     FOUR4FREE: 'Four4Free',
@@ -73,6 +93,39 @@ const DAY_MAP = {
     SAT: 6, SATURDAY: 6
 };
 
+const STATE_MIN_PLANS = {
+    ACT: 3,
+    NSW: 40,
+    QLD: 10,
+    SA: 5,
+    TAS: 2,
+    VIC: 20
+};
+
+function markersForState(state) {
+    return {
+        begin: `// BEGIN CDR-MANAGED ${state} PLANS (updated monthly by scripts/update-plans.js)`,
+        end: `// END CDR-MANAGED ${state} PLANS`
+    };
+}
+
+function matchNetworks(distributors) {
+    const arr = Array.isArray(distributors) ? distributors : [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of arr) {
+        const s = String(raw || '').trim();
+        for (const net of NETWORK_MAP) {
+            if (net.re.test(s) && !seen.has(net.key)) {
+                seen.add(net.key);
+                out.push(net);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
 function round2(n) {
     return Math.round(n * 100) / 100;
 }
@@ -83,6 +136,13 @@ function round4(n) {
 
 function isHalfHour(hhmm) {
     return /^([01]\d|2[0-3]):(00|30)$/.test(hhmm);
+}
+
+function hhmmToMin(hhmm) {
+    if (hhmm === '23:59') return 24 * 60;
+    const m = String(hhmm || '').match(/^(\d{2}):(\d{2})$/);
+    if (!m) return null;
+    return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
 }
 
 function normStart(t) {
@@ -130,7 +190,6 @@ function normDays(daysArr) {
         else if (DAY_MAP[d] != null) set.add(DAY_MAP[d]);
     }
     if (!set.size) return sawPublicHolidayOnly ? [] : ALL_DAYS.slice();
-    // Preserve canonical ordering (Mon..Sun).
     return ALL_DAYS.filter((n) => set.has(n));
 }
 
@@ -159,30 +218,83 @@ function periodMonths(startDate, endDate) {
     return out.length && out.length < 12 ? out : null;
 }
 
-function cleanName(rawName, company, rateType) {
+function weeklyHours(windows) {
+    const slots = new Set();
+    for (const w of windows) {
+        const s = hhmmToMin(w.start);
+        const e = w.end === '00:00' ? 24 * 60 : hhmmToMin(w.end);
+        if (s == null || e == null) continue;
+        const ranges = e > s ? [[s, e]] : [[s, 24 * 60], [0, e]];
+        const days = Array.isArray(w.days) && w.days.length ? w.days : ALL_DAYS;
+        for (const d of days) {
+            for (const [rs, re] of ranges) {
+                for (let m = rs; m < re; m += 30) {
+                    slots.add(d * 48 + Math.floor(m / 30));
+                }
+            }
+        }
+    }
+    return slots.size / 2;
+}
+
+function isOvernightWindow(w) {
+    const s = hhmmToMin(w.start);
+    const e = hhmmToMin(w.end);
+    if (s == null || e == null) return false;
+    const startsOvernight = s >= 22 * 60 || s < 6 * 60;
+    const endsEarly = e > 0 && e <= 7 * 60;
+    return startsOvernight && endsEarly;
+}
+
+function cleanName(rawName, company, rateType, networkLabel) {
+    const netLabel = networkLabel || 'Ausgrid';
     let s = String(rawName || '').trim();
+
+    // Strip controlled-load suffixes BEFORE stripping Switched On / trailing modifiers so CL variants merge.
+    s = s.replace(/\s*\+\s*CL\s*[12]?\b.*$/i, '');
+    s = s.replace(/\s*[-–,]?\s*\bControlled\s+Load(?:\s*[12])?\b.*$/i, '');
+    s = s.replace(/\s*\(\s*CL\s*[12]?\s*\)\s*$/i, '');
+
     // Remove leading state/punctuation and repeated company/brand prefixes.
-    s = s.replace(/^\s*NSW\s*[-–]?\s*/i, '');
+    s = s.replace(/^\s*(?:NSW|QLD|SA|TAS|ACT|VIC)\s*[-–]?\s*/i, '');
     s = s.replace(/^[-–]+\s*/, '');
-    const escCompany = company.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    s = s.replace(new RegExp(`^${escCompany}\\s*[-–]?\\s*`, 'i'), '');
-    if (company === 'EnergyAustralia') s = s.replace(/^Energy\s*Australia\s*[-–]?\s*/i, '');
-    if (company === 'Engie') s = s.replace(/^(?:NSW\s*[-–]?\s*)?ENGIE\s*[-–]?\s*/i, '');
-    if (company === 'GEE Energy') s = s.replace(/^GEE(?:\s+Energy)?\s*[-–]?\s*/i, '');
-    if (company === 'Red Energy') s = s.replace(/^Red(?:\s+Energy)?\s*[-–]?\s*/i, '');
-    if (company === 'Kogan') s = s.replace(/^Kogan(?:\s+Energy)?\s*[-–]?\s*/i, '');
+    if (company === 'Aurora') {
+        s = s.replace(/^aurora\+\s*/i, 'Plus ');
+        s = s.replace(/^Aurora(?:\s+Energy)?\s*[-–]?\s*/i, '');
+    } else if (company === 'EnergyAustralia') {
+        s = s.replace(/^Energy\s*Australia\s*[-–]?\s*/i, '');
+    } else if (company === 'Engie') {
+        s = s.replace(/^(?:(?:NSW|QLD|SA|TAS|ACT|VIC)\s*[-–]?\s*)?ENGIE\s*[-–]?\s*/i, '');
+    } else if (company === 'GEE Energy') {
+        s = s.replace(/^GEE(?:\s+Energy)?\s*[-–]?\s*/i, '');
+    } else if (company === 'Red Energy') {
+        s = s.replace(/^Red(?:\s+Energy)?\s*[-–]?\s*/i, '');
+    } else if (company === 'Kogan') {
+        s = s.replace(/^Kogan(?:\s+Energy)?\s*[-–]?\s*/i, '');
+    } else if (company === 'ActewAGL') {
+        s = s.replace(/^ActewAGL\s*[-–]?\s*/i, '');
+    } else if (company === '1st Energy') {
+        s = s.replace(/^1st\s*Energy\s*[-–]?\s*/i, '');
+    } else if (company === 'Energy Locals') {
+        s = s.replace(/^Energy\s*Locals\s*[-–]?\s*/i, '');
+    } else {
+        const escCompany = company.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        s = s.replace(new RegExp(`^${escCompany}\\s*[-–]?\\s*`, 'i'), '');
+    }
     s = s.replace(/^[-–]+\s*/, '');
 
     // Strip parenthetical tariff/network annotations and trailing network/channel tags.
-    s = s.replace(/\s*\((?:Ausgrid|Residential|Resi|Market|Standing|Elec|Electricity|Flexible Rate[^)]*|Two Rate[^)]*|Single Rate[^)]*|Bundled|CL\d?|CTL)[^)]*\)/gi, '');
-    s = s.replace(/\s*[-–]\s*(?:Ausgrid|Endeavour|Essential|NSW|Residential|Resi|Online|Direct|Market|CL\d?|Controlled Load).*$/i, '');
-    s = s.replace(/\s+NSW\s+Ausgrid(?:\s+Residential)?(?:\s+TOU)?\s*$/i, '');
+    s = s.replace(/\s*\((?:Ausgrid|Endeavour|Essential|Energex|SAPN|SA Power|Evoenergy|TasNetworks|CitiPower|Powercor|Jemena|United|AusNet|Residential|Resi|Market|Standing|Elec|Electricity|Flexible Rate[^)]*|Two Rate[^)]*|Single Rate[^)]*|Bundled|CL\d?|CTL|smart meters?)[^)]*\)/gi, '');
+    s = s.replace(/\s*[-–]\s*(?:Ausgrid|Endeavour|Essential|Energex|SAPN|SA Power|Evoenergy|TasNetworks|CitiPower|Powercor|Jemena|United|AusNet|NSW|QLD|SA|TAS|ACT|VIC|Residential|Resi|Online|Direct|Market|CL\d?|Controlled Load).*$/i, '');
+    s = s.replace(/\s+(?:NSW|QLD|SA|TAS|ACT|VIC)\s+(?:Ausgrid|Endeavour|Essential|Energex|SAPN|Evoenergy|TasNetworks|CitiPower|Powercor|Jemena|United|AusNet)(?:\s+Residential)?(?:\s+TOU)?\s*$/i, '');
+    s = s.replace(/\s*\b(?:NSW|QLD|SA|TAS|ACT|VIC)\b\s*$/i, '');
+    // Strip VEC month-year tags such as "- NOV2026", "NOV 2026", or "- Oct'26".
+    s = s.replace(/\s*[-–]?\s*\b(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*['’]?\s*(?:20)?\d{2}\b/gi, '');
     s = s.replace(/\s+Switched On\s+\d+(?:\.\d+)?!?$/i, '');
     s = s.replace(/\s*\b(?:Residential|Resi)\b\s*/gi, ' ');
-    s = s.replace(/\s+\b(?:Ongoing|Direct|Online|TOU)\b$/i, '');
-    s = s.replace(/\s*\(CL\d?\)\s*$/i, '');
-    s = s.replace(/\s+\bCL[12]?\b$/i, '');
-    s = s.replace(/\s*[-–+]+\s*$/, '');
+    s = s.replace(/\s+\b(?:Ongoing|Direct|Online|TOU|with)\b$/i, '');
+    s = s.replace(/\s*\bCL[12]?\b$/i, '');
+    s = s.replace(/\s*[-–+,]+\s*$/, '');
     s = s.replace(/\s+/g, ' ').trim();
 
     if (company === 'AGL') {
@@ -190,11 +302,13 @@ function cleanName(rawName, company, rateType) {
         else if (/^Solar Sharer(?:\s+Offer)?$/i.test(s)) s = 'Solar Sharer';
         else s = s.replace(/\s+Offer$/i, '');
     } else if (company === 'EnergyAustralia') {
-        if (/^Seniors(?:\s+Offer)?$/i.test(s)) s = 'NSW Seniors';
+        if (/^Seniors(?:\s+Offer)?$/i.test(s)) s = `${netLabel === 'Ausgrid' || netLabel === 'Endeavour' || netLabel === 'Essential Energy' ? 'NSW ' : ''}Seniors`;
         else s = s.replace(/\s+Offer$/i, '');
     } else if (company === 'Red Energy') {
         if (/^Living Energy(?:\s+Saver)?$/i.test(s)) s = 'Living Energy Saver';
         else s = s.replace(/\s+Offer$/i, '');
+    } else if (company === 'CovaU') {
+        s = s.replace(/\s+\b(?:Single|TOU)\b$/i, '').replace(/\s+Offer$/i, '');
     } else if (company === 'GloBird') {
         const upper = s.toUpperCase();
         const mapped = Object.keys(GLOBIRD_NAME_MAP).find((k) => upper === k || upper.startsWith(k + ' '));
@@ -204,20 +318,27 @@ function cleanName(rawName, company, rateType) {
         s = s.replace(/\s+Offer$/i, '');
     }
 
-    s = s.replace(/\s*[-–+]+\s*$/, '').replace(/^[-–]+\s*/, '').replace(/\s+/g, ' ').trim();
+    s = s.replace(/\s*,\s*[-–]\s*/g, ' - ');
+    s = s.replace(/\s*[-–+,]+\s*$/, '').replace(/^[-–]+\s*/, '').replace(/\s+/g, ' ').trim();
+    // Drop unmatched opening paren left when a trailing descriptor was stripped.
+    if ((s.match(/\(/g) || []).length > (s.match(/\)/g) || []).length) {
+        s = s.replace(/\(\s*$/, '').replace(/\s*\(/g, ' ');
+    }
+    s = s.replace(/\s+/g, ' ').trim();
     if (!s) return null;
 
     const kind = rateType === 'tou' ? 'TOU' : 'Flat';
-    const build = (mid) => `${company} ${mid} (Ausgrid, ${kind})`;
-    let full = build(s);
-    if (full.length > MAX_NAME_LEN) {
-        const trimmed = s.replace(/\s+(?:Variable|Plan|Electricity|Elec)$/i, '').trim();
-        if (trimmed) {
-            s = trimmed;
-            full = build(s);
-        }
+    const buildLabel = (mid) => `${company} ${mid} (${kind})`;
+    const buildFull = (mid) => `${company} ${mid} (${netLabel}, ${kind})`;
+
+    if (buildLabel(s).length > MAX_LABEL_LEN || (netLabel === 'Ausgrid' && buildFull(s).length > MAX_AUSGRID_NAME_LEN)) {
+        const trimmed = s.replace(/\s+(?:Variable|Plan|Electricity|Elec|Rate)$/i, '').trim();
+        if (trimmed) s = trimmed;
     }
-    if (full.length > MAX_NAME_LEN) return null;
+    const label = buildLabel(s);
+    const full = buildFull(s);
+    if (label.length > MAX_LABEL_LEN) return null;
+    if (netLabel === 'Ausgrid' && full.length > MAX_AUSGRID_NAME_LEN) return null;
     return full;
 }
 
@@ -273,12 +394,25 @@ function sortFitTiers(rates) {
     return clean;
 }
 
+function dedupFitTiers(tiers) {
+    const uniq = [];
+    for (const t of tiers) {
+        if (!uniq.some((u) => u.rate === t.rate && u.vol === t.vol)) uniq.push(t);
+    }
+    uniq.sort((a, b) => {
+        const aCap = a.vol != null ? 0 : 1;
+        const bCap = b.vol != null ? 0 : 1;
+        return aCap - bCap;
+    });
+    return uniq;
+}
+
 function parseFit(ec) {
     const fitArr = Array.isArray(ec.solarFeedInTariff) ? ec.solarFeedInTariff : [];
     const retailerFits = fitArr.filter((f) => f && String(f.payerType || '').toUpperCase() === 'RETAILER');
     if (!retailerFits.length) return { feedIn: 0, feedInWindows: null };
 
-    // Red Energy EA029 two-way FiT: prefer standard singleTariff when timeVaryingTariffs is EA029/two-way/surplus.
+    // Red Energy EA029 two-way FiT: prefer standard singleTariff entries when timeVaryingTariffs is EA029/two-way/surplus.
     const standardSingle = retailerFits.filter((f) => f.singleTariff && (Array.isArray(f.singleTariff.rates) || f.singleTariff.amount != null));
     const nonEa029Varying = retailerFits.filter((f) => {
         if (!f.timeVaryingTariffs) return false;
@@ -289,7 +423,7 @@ function parseFit(ec) {
 
     let activeFits;
     if (standardSingle.length && (hasEa029 || !nonEa029Varying.length)) {
-        activeFits = [standardSingle[0]];
+        activeFits = standardSingle;
     } else if (nonEa029Varying.length) {
         activeFits = nonEa029Varying;
     } else {
@@ -297,6 +431,7 @@ function parseFit(ec) {
     }
 
     let baseFeedIn = null;
+    const singleRawTiers = [];
     const winGroups = new Map();
 
     for (const fit of activeFits) {
@@ -304,23 +439,7 @@ function parseFit(ec) {
         if (fit.singleTariff && (Array.isArray(fit.singleTariff.rates) || fit.singleTariff.amount != null)) {
             const st = fit.singleTariff;
             const rawRates = Array.isArray(st.rates) ? st.rates : [{ unitPrice: st.amount }];
-            const tiers = sortFitTiers(rawRates);
-            if (!tiers.length) continue;
-            if (tiers.length >= 3) return null;
-            if (tiers.length === 1) {
-                baseFeedIn = tiers[0].rate;
-            } else {
-                if (tiers[0].vol == null) return null;
-                baseFeedIn = tiers[1].rate;
-                const key = `00:00|23:59|${ALL_DAYS.join(',')}`;
-                if (!winGroups.has(key)) {
-                    winGroups.set(key, {
-                        start: '00:00', end: '23:59', days: ALL_DAYS.slice(),
-                        tiers: [], descCap: null
-                    });
-                }
-                winGroups.get(key).tiers.push(...tiers);
-            }
+            singleRawTiers.push(...sortFitTiers(rawRates));
             continue;
         }
 
@@ -333,6 +452,13 @@ function parseFit(ec) {
             const rawRates = Array.isArray(band.rates) ? band.rates : (band.amount != null ? [{ unitPrice: band.amount }] : []);
             const tiers = sortFitTiers(rawRates);
             if (!tiers.length) continue;
+
+            const bandType = String(band.type || '').toUpperCase();
+            if ((bandType === 'OFF_PEAK' || bandType === 'OFFPEAK') && tiers.length === 1 && tiers[0].vol == null) {
+                baseFeedIn = tiers[0].rate;
+                continue;
+            }
+
             const tvs = Array.isArray(band.timeVariations) ? band.timeVariations : [];
             if (!tvs.length) {
                 if (tiers.length >= 3) return null;
@@ -374,20 +500,43 @@ function parseFit(ec) {
         }
     }
 
-    const feedIn = baseFeedIn != null ? baseFeedIn : 0;
     const feedInWindows = [];
 
-    for (const grp of winGroups.values()) {
-        // Deduplicate identical (rate, vol) tiers.
-        const uniq = [];
-        for (const t of grp.tiers) {
-            if (!uniq.some((u) => u.rate === t.rate && u.vol === t.vol)) uniq.push(t);
+    if (singleRawTiers.length) {
+        const singleTiers = dedupFitTiers(singleRawTiers);
+        if (singleTiers.length >= 3) return null;
+        if (singleTiers.length === 2) {
+            if (singleTiers[0].vol == null || singleTiers[1].vol != null) return null;
+            baseFeedIn = singleTiers[1].rate;
+            feedInWindows.push({
+                rate: singleTiers[0].rate,
+                start: '00:00',
+                end: '23:59',
+                days: ALL_DAYS.slice(),
+                capKwh: singleTiers[0].vol,
+                overRate: singleTiers[1].rate
+            });
+        } else if (singleTiers.length === 1) {
+            if (singleTiers[0].vol != null) {
+                baseFeedIn = 0;
+                feedInWindows.push({
+                    rate: singleTiers[0].rate,
+                    start: '00:00',
+                    end: '23:59',
+                    days: ALL_DAYS.slice(),
+                    capKwh: singleTiers[0].vol,
+                    overRate: 0
+                });
+            } else {
+                baseFeedIn = singleTiers[0].rate;
+            }
         }
-        uniq.sort((a, b) => {
-            const aCap = a.vol != null ? 0 : 1;
-            const bCap = b.vol != null ? 0 : 1;
-            return aCap - bCap;
-        });
+    }
+
+    const feedIn = baseFeedIn != null ? baseFeedIn : 0;
+
+    for (const grp of winGroups.values()) {
+        const uniq = dedupFitTiers(grp.tiers);
         if (uniq.length >= 3) return null;
         if (uniq.length === 2) {
             if (uniq[0].vol == null) return null;
@@ -434,7 +583,6 @@ function parseFit(ec) {
 }
 
 function collapseSeasonalWindows(windows) {
-    // Group by (start, end, daysKey) and merge months sets; if all 12 months covered, omit months.
     const bySig = new Map();
     for (const w of windows) {
         const dKey = w.days.join(',');
@@ -490,7 +638,19 @@ function extractControlledLoad(ec, useMult) {
     return rates;
 }
 
-function parsePlan(detail, retailer, rawNameOverride) {
+function allowPlanType(detailType, retailer, network) {
+    const t = String(detailType || '').toUpperCase();
+    if (t === 'MARKET' || !t) return true;
+    if (t === 'STANDING') {
+        return Boolean(retailer.includeStanding || (retailer.includeStandingInTas && network.state === 'TAS'));
+    }
+    if (t === 'REGULATED') {
+        return Boolean(retailer.includeRegulated);
+    }
+    return false;
+}
+
+function parsePlan(detail, retailer, rawNameOverride, targetNetwork) {
     if (!detail || typeof detail !== 'object') return { ok: false, reason: 'empty detail' };
     const ec = detail.electricityContract;
     if (!ec || typeof ec !== 'object') return { ok: false, reason: 'no electricityContract' };
@@ -499,18 +659,19 @@ function parsePlan(detail, retailer, rawNameOverride) {
     if (cust !== 'RESIDENTIAL') return { ok: false, reason: 'non-residential' };
 
     const rawName = rawNameOverride || detail.displayName || '';
-    const isStanding = String(detail.type || '').toUpperCase() === 'STANDING';
-    if (isStanding && !retailer.includeStanding) return { ok: false, reason: 'standing offer' };
     if (/\bbusiness\b/i.test(rawName)) return { ok: false, reason: 'business plan' };
+
+    const dists = (detail.geography && Array.isArray(detail.geography.distributors)) ? detail.geography.distributors : [];
+    const network = targetNetwork || matchNetworks(dists)[0];
+    if (!network) return { ok: false, reason: 'unmanaged distributor' };
+
+    if (!allowPlanType(detail.type, retailer, network)) return { ok: false, reason: `plan type ${detail.type}` };
 
     if (retailer.allPlans) {
         if (AGL_EXCLUDE_NAME.test(rawName)) return { ok: false, reason: 'excluded AGL variant' };
     } else if (EXCLUDE_NAME.test(rawName)) {
         return { ok: false, reason: 'excluded name' };
     }
-
-    const dists = (detail.geography && Array.isArray(detail.geography.distributors)) ? detail.geography.distributors : [];
-    if (!dists.some((d) => /ausgrid/i.test(String(d)))) return { ok: false, reason: 'not Ausgrid' };
 
     const periods = Array.isArray(ec.tariffPeriod) ? ec.tariffPeriod : [];
     if (!periods.length) return { ok: false, reason: 'no tariffPeriod' };
@@ -549,7 +710,7 @@ function parsePlan(detail, retailer, rawNameOverride) {
         const flat = toIncGstCents(sr.rates[0] && sr.rates[0].unitPrice, useMult);
         if (flat == null || flat <= 0) return { ok: false, reason: 'non-positive flat rate' };
 
-        const name = cleanName(rawName, retailer.company, 'flat');
+        const name = cleanName(rawName, retailer.company, 'flat', network.label);
         if (!name) return { ok: false, reason: `name too long: ${rawName}` };
 
         const plan = {
@@ -560,12 +721,12 @@ function parsePlan(detail, retailer, rawNameOverride) {
             cl
         };
         if (fit.feedInWindows) {
-            plan.clock = 'local';
+            plan.clock = network.clock;
             plan.feedInWindows = fit.feedInWindows;
         }
         plan.demand = { e: false };
         plan.asAt = asAt;
-        return { ok: true, company: retailer.company, name, hasCl, clRates, plan };
+        return { ok: true, state: network.state, networkKey: network.key, networkLabel: network.label, company: retailer.company, name, hasCl, clRates, plan };
     }
 
     // Parse TOU bands across periods.
@@ -585,9 +746,6 @@ function parsePlan(detail, retailer, rawNameOverride) {
             }
             continue;
         }
-        // Find this period's OFF_PEAK rate so seasonal PEAK entries billed at OFF_PEAK rate
-        // (common on Ausgrid Apr-May & Sep-Oct periods) are collapsed instead of triggering
-        // "multiple distinct peak rates".
         const periodOffpeakRates = new Set();
         for (const tr of touRates) {
             const bt = String(tr.type || '').toUpperCase();
@@ -621,6 +779,10 @@ function parsePlan(detail, retailer, rawNameOverride) {
             if (r0 === 0) {
                 if (!wins.length) return { ok: false, reason: 'unwindowed zero rate' };
                 freeBands.push({ rate: 0, capKwh: vol0, wins });
+                if (rawRates.length === 2) {
+                    const r1 = toIncGstCents(rawRates[1].unitPrice, useMult);
+                    if (r1 != null && r1 > 0) offpeakBands.push({ rate: r1, wins: [] });
+                }
                 continue;
             }
             if (vol0 != null) {
@@ -633,7 +795,6 @@ function parsePlan(detail, retailer, rawNameOverride) {
 
             const bandType = String(tr.type || '').toUpperCase();
             if ((bandType === 'PEAK' || bandType === 'SHOULDER') && periodOffpeakRates.has(r0)) {
-                // Non-peak season billed at the same rate as off-peak; skip window.
                 continue;
             }
             if (bandType === 'PEAK') {
@@ -650,7 +811,36 @@ function parsePlan(detail, retailer, rawNameOverride) {
         }
     }
 
-    // Determine distinct positive rates to reject fake-TOU single-rate copies.
+    // VEC all-SHOULDER 2- and 3-band TOU reclassification.
+    if (!peakBands.length && !offpeakBands.length && shoulderBands.length >= 2) {
+        const byRate = new Map();
+        for (const b of shoulderBands) {
+            if (!byRate.has(b.rate)) byRate.set(b.rate, []);
+            byRate.get(b.rate).push(...b.wins);
+        }
+        const ratesDesc = Array.from(byRate.keys()).sort((a, b) => b - a);
+        if (ratesDesc.length >= 4) return { ok: false, reason: 'VEC TOU with >=4 shoulder rates' };
+        if (ratesDesc.length >= 2) {
+            shoulderBands.length = 0;
+            peakBands.push({ rate: ratesDesc[0], wins: byRate.get(ratesDesc[0]) });
+            if (ratesDesc.length === 2) {
+                offpeakBands.push({ rate: ratesDesc[1], wins: byRate.get(ratesDesc[1]) });
+            } else {
+                const rA = ratesDesc[1];
+                const rB = ratesDesc[2];
+                const wA = byRate.get(rA);
+                const wB = byRate.get(rB);
+                if (weeklyHours(wB) > weeklyHours(wA)) {
+                    offpeakBands.push({ rate: rB, wins: wB });
+                    shoulderBands.push({ rate: rA, wins: wA });
+                } else {
+                    offpeakBands.push({ rate: rA, wins: wA });
+                    shoulderBands.push({ rate: rB, wins: wB });
+                }
+            }
+        }
+    }
+
     const positiveRates = new Set();
     for (const b of peakBands.concat(shoulderBands, offpeakBands)) {
         if (b.rate > 0) positiveRates.add(b.rate);
@@ -668,7 +858,6 @@ function parsePlan(detail, retailer, rawNameOverride) {
         tou.free = freeObj;
     }
 
-    // Off-peak and optional superOffpeak.
     let baseOffpeak = null;
     if (offpeakBands.length) {
         baseOffpeak = offpeakBands.find((b) => !b.wins.length)
@@ -686,16 +875,23 @@ function parsePlan(detail, retailer, rawNameOverride) {
         }
     }
 
-    // Peak & shoulder handling (including Origin Battery Charge: 1 peak + lower SHOULDER > 20c kept as shoulder).
-    const activePeakRates = new Set(peakBands.map((b) => b.rate));
+    // Endeavour-style seasonal peak collapse when distinct peak rates are within <= 5%.
+    const activePeakRates = Array.from(new Set(peakBands.map((b) => b.rate))).sort((a, b) => a - b);
+    if (activePeakRates.length > 1) {
+        const minPeak = activePeakRates[0];
+        const maxPeak = activePeakRates[activePeakRates.length - 1];
+        if ((maxPeak - minPeak) / minPeak > 0.05) {
+            return { ok: false, reason: 'multiple distinct peak rates' };
+        }
+    }
+
     const activeShoulderRates = new Set(shoulderBands.map((b) => b.rate));
-    if (activePeakRates.size > 1) return { ok: false, reason: 'multiple distinct peak rates' };
     if (activeShoulderRates.size > 1) return { ok: false, reason: 'multiple distinct shoulder rates' };
 
     if (peakBands.length) {
         const peakWins = collapseSeasonalWindows(peakBands.flatMap((b) => b.wins));
         if (peakWins.length) {
-            tou.peak = { rate: peakBands[0].rate, windows: peakWins };
+            tou.peak = { rate: activePeakRates[0], windows: peakWins };
         } else if (!baseOffpeak) {
             baseOffpeak = peakBands[0];
         }
@@ -704,28 +900,42 @@ function parsePlan(detail, retailer, rawNameOverride) {
     if (shoulderBands.length) {
         const sRate = shoulderBands[0].rate;
         const sWins = collapseSeasonalWindows(shoulderBands.flatMap((b) => b.wins));
-        if (sWins.length) {
-            const isOriginShoulder = tou.peak && sRate > 20 && sRate < tou.peak.rate;
-            if (isOriginShoulder || !baseOffpeak || sRate !== baseOffpeak.rate) {
+        if (sWins.length && (!baseOffpeak || sRate !== baseOffpeak.rate)) {
+            const isOvernightEv = !tou.superOffpeak && baseOffpeak && sRate < baseOffpeak.rate && sRate <= 20
+                && sWins.every(isOvernightWindow);
+            if (isOvernightEv) {
+                tou.superOffpeak = { rate: sRate, windows: sWins };
+            } else {
                 tou.shoulder = { rate: sRate, windows: sWins };
             }
         }
     }
 
-    if (!baseOffpeak) {
-        // Fallback: if no OFF_PEAK was labelled, take the lowest remaining windowed band as offpeak.
-        const fallback = tou.shoulder || tou.peak;
-        if (!fallback) return { ok: false, reason: 'no offpeak rate' };
-        baseOffpeak = { rate: fallback.rate };
+    // 2-band short-window inversion (e.g. Origin Night Shift 42h/wk, Weekday Shift 40h/wk; keeps Weekend Shift 48h/wk).
+    if (peakBands.length && offpeakBands.length && !freeBands.length && !shoulderBands.length && !tou.superOffpeak
+        && baseOffpeak && baseOffpeak.wins.length > 0 && baseOffpeak.rate <= 20 && baseOffpeak.rate < activePeakRates[0]) {
+        const offHours = weeklyHours(baseOffpeak.wins);
+        if (offHours > 0 && offHours < 45) {
+            tou.superOffpeak = { rate: baseOffpeak.rate, windows: collapseSeasonalWindows(baseOffpeak.wins) };
+            tou.offpeak = { rate: activePeakRates[0] };
+            delete tou.peak;
+        }
     }
-    tou.offpeak = { rate: baseOffpeak.rate };
 
-    // Ensure at least one active window band remains.
+    if (!tou.offpeak) {
+        if (!baseOffpeak) {
+            const fallback = tou.shoulder || tou.peak;
+            if (!fallback) return { ok: false, reason: 'no offpeak rate' };
+            baseOffpeak = { rate: fallback.rate };
+        }
+        tou.offpeak = { rate: baseOffpeak.rate };
+    }
+
     if (!tou.free && !tou.superOffpeak && !tou.peak && !tou.shoulder) {
         return { ok: false, reason: 'no TOU windows' };
     }
 
-    const name = cleanName(rawName, retailer.company, 'tou');
+    const name = cleanName(rawName, retailer.company, 'tou', network.label);
     if (!name) return { ok: false, reason: `name too long: ${rawName}` };
 
     const plan = {
@@ -733,26 +943,36 @@ function parsePlan(detail, retailer, rawNameOverride) {
         daily,
         feedIn: fit.feedIn,
         cl,
-        clock: 'local',
+        clock: network.clock,
         tou
     };
     if (fit.feedInWindows) plan.feedInWindows = fit.feedInWindows;
     plan.demand = { e: false };
     plan.asAt = asAt;
-    return { ok: true, company: retailer.company, name, hasCl, clRates, plan };
+    return { ok: true, state: network.state, networkKey: network.key, networkLabel: network.label, company: retailer.company, name, hasCl, clRates, plan };
+}
+
+function canonicalize(obj) {
+    if (Array.isArray(obj)) return obj.map(canonicalize);
+    if (!obj || typeof obj !== 'object') return obj;
+    const out = {};
+    Object.keys(obj).sort().forEach((k) => {
+        if (k !== 'asAt' && obj[k] !== undefined) out[k] = canonicalize(obj[k]);
+    });
+    return out;
 }
 
 function signatureWithoutAsAt(plan) {
-    const copy = Object.assign({}, plan);
-    delete copy.asAt;
-    return JSON.stringify(copy);
+    return JSON.stringify(canonicalize(plan));
 }
 
 function mergeVariants(parsedPlans) {
     const groups = new Map();
     for (const item of parsedPlans) {
         if (!item || !item.ok) continue;
-        const key = `${item.company}|${item.name}`;
+        const st = item.state || 'NSW';
+        const nk = item.networkKey || 'ausgrid';
+        const key = `${st}|${nk}|${item.company}|${item.name}`;
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(item);
     }
@@ -762,8 +982,6 @@ function mergeVariants(parsedPlans) {
         const latestDate = group.reduce((max, x) => (x.plan.asAt > max ? x.plan.asAt : max), '');
         const latest = group.filter((x) => x.plan.asAt === latestDate);
 
-        // Prefer non-CL variant's daily supply charge if present; otherwise lowest daily charge.
-        // Sort deterministically so concurrent fetch order can never affect the chosen variant.
         const nonCl = latest.filter((x) => !x.hasCl);
         const dailySource = (nonCl.length ? nonCl : latest).slice().sort((a, b) => {
             if (a.plan.daily !== b.plan.daily) return a.plan.daily - b.plan.daily;
@@ -775,7 +993,6 @@ function mergeVariants(parsedPlans) {
         });
         const daily = dailySource[0].plan.daily;
 
-        // Deterministic CL1 selection: always minimum positive CL rate across latest variants (fallback all).
         const latestPosCl = latest.flatMap((x) => (Array.isArray(x.clRates) ? x.clRates : (x.plan.cl > 0 ? [x.plan.cl] : []))).filter((r) => r > 0);
         const allPosCl = group.flatMap((x) => (Array.isArray(x.clRates) ? x.clRates : (x.plan.cl > 0 ? [x.plan.cl] : []))).filter((r) => r > 0);
         const cl = latestPosCl.length ? Math.min(...latestPosCl) : (allPosCl.length ? Math.min(...allPosCl) : 0);
@@ -783,16 +1000,22 @@ function mergeVariants(parsedPlans) {
         const base = JSON.parse(JSON.stringify(dailySource[0].plan));
         base.daily = daily;
         base.cl = cl;
-        merged.push({ company: dailySource[0].company, name: dailySource[0].name, plan: base });
+        merged.push({
+            state: dailySource[0].state || 'NSW',
+            networkKey: dailySource[0].networkKey || 'ausgrid',
+            company: dailySource[0].company,
+            name: dailySource[0].name,
+            plan: base
+        });
     }
 
-    // Deduplicate rate-identical plans within the same company, preferring non-promo names, then shorter/cleaner.
-    const byCompanySig = new Map();
+    // Deduplicate rate-identical plans within the same (state, network, company).
+    const byKeySig = new Map();
     for (const item of merged) {
-        const sig = `${item.company}|${signatureWithoutAsAt(item.plan)}`;
-        const prev = byCompanySig.get(sig);
+        const sig = `${item.state}|${item.networkKey}|${item.company}|${signatureWithoutAsAt(item.plan)}`;
+        const prev = byKeySig.get(sig);
         if (!prev) {
-            byCompanySig.set(sig, item);
+            byKeySig.set(sig, item);
             continue;
         }
         const itemPromo = PROMO_DEDUP_RE.test(item.name) ? 1 : 0;
@@ -800,11 +1023,11 @@ function mergeVariants(parsedPlans) {
         if (itemPromo < prevPromo
             || (itemPromo === prevPromo && item.name.length < prev.name.length)
             || (itemPromo === prevPromo && item.name.length === prev.name.length && item.name.localeCompare(prev.name) < 0)) {
-            byCompanySig.set(sig, item);
+            byKeySig.set(sig, item);
         }
     }
 
-    return Array.from(byCompanySig.values()).sort((a, b) => a.name.localeCompare(b.name));
+    return Array.from(byKeySig.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function fmtNum(n) {
@@ -853,7 +1076,7 @@ function formatPlanEntry(name, plan) {
 
     if (plan.rateType === 'flat') {
         const row = [`rateType: 'flat'`, `daily: ${fmtNum(plan.daily)}`, `flat: ${fmtNum(plan.flat)}`, `feedIn: ${fmtNum(plan.feedIn)}`, `cl: ${fmtNum(plan.cl)}`];
-        if (plan.feedInWindows && plan.feedInWindows.length) row.push(`clock: 'local'`);
+        if (plan.feedInWindows && plan.feedInWindows.length) row.push(`clock: '${plan.clock || 'local'}'`);
         lines.push(`                ${row.join(', ')},`);
     } else {
         lines.push(`                rateType: 'tou', daily: ${fmtNum(plan.daily)}, feedIn: ${fmtNum(plan.feedIn)}, cl: ${fmtNum(plan.cl)}, clock: '${plan.clock || 'local'}',`);
@@ -895,102 +1118,144 @@ function formatPlansBlock(entries) {
     return entries.map((e) => formatPlanEntry(e.name, e.plan)).join(',\n');
 }
 
-function replaceManagedBlock(content, blockText) {
+function replaceStateManagedBlock(content, state, blockText) {
     const eol = content.includes('\r\n') ? '\r\n' : '\n';
-    const beginIdx = content.indexOf(BEGIN_MARKER);
-    const endIdx = content.indexOf(END_MARKER);
+    const { begin, end } = markersForState(state);
+    const beginIdx = content.indexOf(begin);
+    const endIdx = content.indexOf(end);
     if (beginIdx === -1 || endIdx === -1 || endIdx <= beginIdx) {
-        throw new Error('Could not locate BEGIN/END CDR-MANAGED AUSGRID PLANS markers in js/templates.js');
+        throw new Error(`Could not locate BEGIN/END markers for ${state} in js/templates.js`);
     }
     const afterBegin = content.indexOf('\n', beginIdx);
     const beforeEndLine = content.lastIndexOf('\n', endIdx);
     if (afterBegin === -1 || beforeEndLine === -1 || beforeEndLine < afterBegin) {
-        throw new Error('Malformed BEGIN/END markers in js/templates.js');
+        throw new Error(`Malformed BEGIN/END markers for ${state} in js/templates.js`);
     }
     const normalizedBlock = blockText ? blockText.replace(/\r?\n/g, eol) + eol : '';
     return content.slice(0, afterBegin + 1) + normalizedBlock + content.slice(beforeEndLine + 1);
 }
 
-function extractManualAusgridNames(templatesSource, constantsSource) {
-    const withoutManaged = replaceManagedBlock(templatesSource, '');
+function extractManualNamesByState(templatesSource, constantsSource) {
+    let stripped = templatesSource;
+    for (const st of MANAGED_STATES) {
+        stripped = replaceStateManagedBlock(stripped, st, '');
+    }
     const ctx = { Amber: {}, console };
     vm.createContext(ctx);
     vm.runInContext(constantsSource, ctx, { filename: 'js/constants.js' });
-    vm.runInContext(withoutManaged, ctx, { filename: 'js/templates.js' });
-    const nsw = (ctx.Amber.supplierTemplates && ctx.Amber.supplierTemplates.NSW) || {};
-    return new Set(Object.keys(nsw).filter((n) => /ausgrid/i.test(n)));
+    vm.runInContext(stripped, ctx, { filename: 'js/templates.js' });
+    const out = {};
+    for (const st of MANAGED_STATES) {
+        const obj = (ctx.Amber.supplierTemplates && ctx.Amber.supplierTemplates[st]) || {};
+        out[st] = new Set(Object.keys(obj));
+    }
+    return out;
 }
 
-function extractManagedAusgridPlans(templatesSource, constantsSource) {
-    const beginIdx = templatesSource.indexOf(BEGIN_MARKER);
-    const endIdx = templatesSource.indexOf(END_MARKER);
-    if (beginIdx === -1 || endIdx === -1 || endIdx <= beginIdx) return {};
-    const afterBegin = templatesSource.indexOf('\n', beginIdx);
-    const beforeEndLine = templatesSource.lastIndexOf('\n', endIdx);
-    const managedSnippet = templatesSource.slice(afterBegin + 1, beforeEndLine + 1).trim();
-    if (!managedSnippet) return {};
-    const ctx = { Amber: {}, console };
-    vm.createContext(ctx);
-    vm.runInContext(constantsSource, ctx, { filename: 'js/constants.js' });
-    vm.runInContext(`
-        const ALL_DAYS = [1, 2, 3, 4, 5, 6, 0];
-        const WEEKDAYS = [1, 2, 3, 4, 5];
-        const WEEKENDS = [6, 0];
-        const AUSGRID_SEASONS = [11, 12, 1, 2, 3, 6, 7, 8];
-        Amber.__managed = {
-            ${managedSnippet}
-        };
-    `, ctx, { filename: 'managed-ausgrid-plans' });
-    return ctx.Amber.__managed || {};
+function extractManagedPlansByState(templatesSource, constantsSource) {
+    const out = {};
+    for (const st of MANAGED_STATES) {
+        const { begin, end } = markersForState(st);
+        const beginIdx = templatesSource.indexOf(begin);
+        const endIdx = templatesSource.indexOf(end);
+        if (beginIdx === -1 || endIdx === -1 || endIdx <= beginIdx) {
+            out[st] = {};
+            continue;
+        }
+        const afterBegin = templatesSource.indexOf('\n', beginIdx);
+        const beforeEndLine = templatesSource.lastIndexOf('\n', endIdx);
+        const managedSnippet = templatesSource.slice(afterBegin + 1, beforeEndLine + 1).trim();
+        if (!managedSnippet) {
+            out[st] = {};
+            continue;
+        }
+        const ctx = { Amber: {}, console };
+        vm.createContext(ctx);
+        vm.runInContext(constantsSource, ctx, { filename: 'js/constants.js' });
+        vm.runInContext(`
+            const ALL_DAYS = [1, 2, 3, 4, 5, 6, 0];
+            const WEEKDAYS = [1, 2, 3, 4, 5];
+            const WEEKENDS = [6, 0];
+            const AUSGRID_SEASONS = [11, 12, 1, 2, 3, 6, 7, 8];
+            Amber.__managed = {
+                ${managedSnippet}
+            };
+        `, ctx, { filename: `managed-${st}-plans` });
+        out[st] = ctx.Amber.__managed || {};
+    }
+    return out;
 }
 
-function validateAusgridPlans(templatesSource, constantsSource) {
+function validateManagedPlans(templatesSource, constantsSource) {
     const ctx = { Amber: {}, console };
     vm.createContext(ctx);
     vm.runInContext(constantsSource, ctx, { filename: 'js/constants.js' });
     vm.runInContext(templatesSource, ctx, { filename: 'js/templates.js' });
-    const nsw = ctx.Amber.supplierTemplates && ctx.Amber.supplierTemplates.NSW;
-    if (!nsw || typeof nsw !== 'object') throw new Error('Amber.supplierTemplates.NSW missing');
+    const allTemplates = ctx.Amber.supplierTemplates;
+    if (!allTemplates || typeof allTemplates !== 'object') throw new Error('Amber.supplierTemplates missing');
 
-    const ausgridNames = Object.keys(nsw).filter((n) => /ausgrid/i.test(n));
+    const managedByState = extractManagedPlansByState(templatesSource, constantsSource);
     const errors = [];
+    const counts = {};
 
-    for (const name of ausgridNames) {
-        if (name.length > MAX_NAME_LEN) {
-            errors.push(`name exceeds ${MAX_NAME_LEN} chars (${name.length}): ${name}`);
+    for (const st of MANAGED_STATES) {
+        const stObj = allTemplates[st];
+        if (!stObj || typeof stObj !== 'object') {
+            errors.push(`Amber.supplierTemplates.${st} missing`);
+            continue;
         }
-        const plan = nsw[name];
-        if (plan.tou) {
-            for (const band of Object.keys(plan.tou)) {
-                const wins = (plan.tou[band] && plan.tou[band].windows) || [];
-                for (const w of wins) {
+        const names = Object.keys(stObj);
+        counts[st] = names.length;
+
+        // Check every plan for 24:00 boundaries.
+        for (const name of names) {
+            const plan = stObj[name];
+            if (plan.tou) {
+                for (const band of Object.keys(plan.tou)) {
+                    const wins = (plan.tou[band] && plan.tou[band].windows) || [];
+                    for (const w of wins) {
+                        if (w.end === '24:00' || w.start === '24:00') {
+                            errors.push(`24:00 boundary in ${st}/${name} ${band}`);
+                        }
+                    }
+                }
+            }
+            if (Array.isArray(plan.feedInWindows)) {
+                for (const w of plan.feedInWindows) {
                     if (w.end === '24:00' || w.start === '24:00') {
-                        errors.push(`24:00 boundary in ${name} ${band}`);
+                        errors.push(`24:00 boundary in ${st}/${name} feedInWindows`);
+                    }
+                }
+            }
+            if (st === 'NSW' && /ausgrid/i.test(name) && name.length > MAX_AUSGRID_NAME_LEN) {
+                errors.push(`Ausgrid name exceeds ${MAX_AUSGRID_NAME_LEN} chars (${name.length}): ${name}`);
+            }
+        }
+
+        // Check rendered label length for all CDR-managed plans.
+        const managedNames = Object.keys(managedByState[st] || {});
+        const nets = NETWORK_MAP.filter((n) => n.state === st);
+        for (const net of nets) {
+            const netPlans = names.filter((n) => ctx.Amber.planMatchesNetwork(n, stObj[n], net.label));
+            const labels = netPlans.map((n) => ({ name: n, label: ctx.Amber.planListLabel(n, net.label) }));
+            for (const item of labels) {
+                if (managedNames.includes(item.name) && item.label.length > MAX_LABEL_LEN) {
+                    errors.push(`${st}/${net.label} label exceeds ${MAX_LABEL_LEN} chars (${item.label.length}): ${item.label}`);
+                }
+            }
+            for (let i = 0; i < labels.length; i++) {
+                for (let j = i + 1; j < labels.length; j++) {
+                    const a = labels[i];
+                    const b = labels[j];
+                    if (a.label === b.label || a.label.includes(b.label) || b.label.includes(a.label)) {
+                        errors.push(`${st}/${net.label} label collision: "${a.label}" vs "${b.label}"`);
                     }
                 }
             }
         }
-        if (Array.isArray(plan.feedInWindows)) {
-            for (const w of plan.feedInWindows) {
-                if (w.end === '24:00' || w.start === '24:00') {
-                    errors.push(`24:00 boundary in ${name} feedInWindows`);
-                }
-            }
-        }
     }
 
-    const labels = ausgridNames.map((n) => ({ name: n, label: ctx.Amber.planListLabel(n, 'Ausgrid') }));
-    for (let i = 0; i < labels.length; i++) {
-        for (let j = i + 1; j < labels.length; j++) {
-            const a = labels[i];
-            const b = labels[j];
-            if (a.label === b.label || a.label.includes(b.label) || b.label.includes(a.label)) {
-                errors.push(`label collision: "${a.label}" vs "${b.label}"`);
-            }
-        }
-    }
-
-    return { ok: errors.length === 0, errors, count: ausgridNames.length };
+    return { ok: errors.length === 0, errors, counts };
 }
 
 function sleep(ms) {
@@ -1052,16 +1317,20 @@ async function fetchRetailerPlans(retailer) {
         if (s.effectiveTo && String(s.effectiveTo).slice(0, 10) < todayIso) return false;
         const cust = String(s.customerType || 'RESIDENTIAL').toUpperCase();
         if (cust !== 'RESIDENTIAL') return false;
-        const type = String(s.type || '').toUpperCase();
-        if (type === 'STANDING' && !retailer.includeStanding) return false;
-        // Pre-filter on summary geography when present to avoid unnecessary detail fetches.
-        if (s.geography && Array.isArray(s.geography.distributors) && s.geography.distributors.length) {
-            if (!s.geography.distributors.some((d) => /ausgrid/i.test(String(d)))) return false;
-        }
         const name = s.displayName || '';
+        if (/\bbusiness\b/i.test(name)) return false;
         if (retailer.allPlans) {
             if (AGL_EXCLUDE_NAME.test(name)) return false;
         } else if (EXCLUDE_NAME.test(name)) {
+            return false;
+        }
+        const matched = (s.geography && Array.isArray(s.geography.distributors) && s.geography.distributors.length)
+            ? matchNetworks(s.geography.distributors)
+            : [];
+        if (s.geography && Array.isArray(s.geography.distributors) && s.geography.distributors.length && !matched.length) {
+            return false;
+        }
+        if (matched.length && !matched.some((net) => allowPlanType(s.type, retailer, net))) {
             return false;
         }
         return true;
@@ -1073,9 +1342,17 @@ async function fetchRetailerPlans(retailer) {
         const detailUrl = `${listUrlBase}/${encodeURIComponent(s.planId)}`;
         const json = await fetchJson(detailUrl, { 'x-v': '3', 'x-min-v': '1' });
         const detail = (json && json.data) || json;
-        const res = parsePlan(detail, retailer, s.displayName);
-        if (res.ok) parsed.push(res);
-        else skipped.push({ name: s.displayName || s.planId, reason: res.reason });
+        const dists = (detail && detail.geography && Array.isArray(detail.geography.distributors)) ? detail.geography.distributors : [];
+        const nets = matchNetworks(dists);
+        if (!nets.length) {
+            skipped.push({ name: s.displayName || s.planId, reason: 'unmanaged distributor' });
+            return;
+        }
+        for (const net of nets) {
+            const res = parsePlan(detail, retailer, s.displayName, net);
+            if (res.ok) parsed.push(res);
+            else skipped.push({ name: `${s.displayName || s.planId} (${net.label})`, reason: res.reason });
+        }
     });
 
     return { retailer, parsed, skipped, totalSummaries: summaries.length, candidateCount: candidates.length };
@@ -1096,14 +1373,64 @@ function diffPlans(oldMap, newEntries) {
     return { added: added.sort(), updated: updated.sort(), removed: removed.sort() };
 }
 
-function formatSummary(diff, totalPlans, aglCount) {
-    const lines = [
-        `NSW Ausgrid CDR plans: ${totalPlans} (${aglCount} AGL)`,
-        `Added (${diff.added.length}): ${diff.added.length ? diff.added.join(', ') : 'none'}`,
-        `Updated (${diff.updated.length}): ${diff.updated.length ? diff.updated.join(', ') : 'none'}`,
-        `Removed (${diff.removed.length}): ${diff.removed.length ? diff.removed.join(', ') : 'none'}`
-    ];
-    return lines.join('\n');
+function resolveStateCollisions(stateEntries, manualSet, state) {
+    // Load constants to reuse Amber.planListLabel & planMatchesNetwork identically to the app.
+    const constantsSource = fs.readFileSync(CONSTANTS_PATH, 'utf8');
+    const ctx = { Amber: {}, console };
+    vm.createContext(ctx);
+    vm.runInContext(constantsSource, ctx, { filename: 'js/constants.js' });
+
+    const nets = NETWORK_MAP.filter((n) => n.state === state);
+    const dropped = [];
+    const kept = stateEntries.slice();
+
+    for (const net of nets) {
+        const manualForNet = Array.from(manualSet).filter((n) => ctx.Amber.planMatchesNetwork(n, {}, net.label));
+        const managedForNet = kept.filter((e) => e.networkKey === net.key);
+
+        // Drop any CDR plan whose label collides with a manual benchmark/plan label.
+        const toDrop = new Set();
+        for (const e of managedForNet) {
+            const label = ctx.Amber.planListLabel(e.name, net.label);
+            for (const m of manualForNet) {
+                const mLabel = ctx.Amber.planListLabel(m, net.label);
+                if (label === mLabel || label.includes(mLabel) || mLabel.includes(label)) {
+                    toDrop.add(e.name);
+                    dropped.push(`${state}/${net.label}: "${e.name}" collided with manual "${m}"`);
+                    break;
+                }
+            }
+        }
+        // Among remaining CDR plans on the same network, if one label is a strict substring of another,
+        // keep the exact/shorter base name and drop the longer promotional variant (preferring Flat/TOU pair).
+        const active = managedForNet.filter((e) => !toDrop.has(e.name)).sort((a, b) => {
+            const la = ctx.Amber.planListLabel(a.name, net.label);
+            const lb = ctx.Amber.planListLabel(b.name, net.label);
+            return la.length - lb.length || a.name.localeCompare(b.name);
+        });
+        for (let i = 0; i < active.length; i++) {
+            if (toDrop.has(active[i].name)) continue;
+            const la = ctx.Amber.planListLabel(active[i].name, net.label);
+            for (let j = i + 1; j < active.length; j++) {
+                if (toDrop.has(active[j].name)) continue;
+                const lb = ctx.Amber.planListLabel(active[j].name, net.label);
+                if (la === lb || lb.includes(la)) {
+                    toDrop.add(active[j].name);
+                    dropped.push(`${state}/${net.label}: "${active[j].name}" collided with "${active[i].name}"`);
+                }
+            }
+        }
+
+        for (let i = kept.length - 1; i >= 0; i--) {
+            if (toDrop.has(kept[i].name)) kept.splice(i, 1);
+        }
+    }
+
+    if (dropped.length) {
+        console.log(`Collision guard dropped ${dropped.length} plan(s):`);
+        dropped.forEach((d) => console.log(`  - ${d}`));
+    }
+    return kept;
 }
 
 function parseArgs(argv) {
@@ -1123,8 +1450,8 @@ async function main() {
     const templatesSource = fs.readFileSync(TEMPLATES_PATH, 'utf8');
     const constantsSource = fs.readFileSync(CONSTANTS_PATH, 'utf8');
 
-    const manualNames = extractManualAusgridNames(templatesSource, constantsSource);
-    const oldManaged = extractManagedAusgridPlans(templatesSource, constantsSource);
+    const manualByState = extractManualNamesByState(templatesSource, constantsSource);
+    const oldManagedByState = extractManagedPlansByState(templatesSource, constantsSource);
 
     const allParsed = [];
     const failures = [];
@@ -1134,8 +1461,7 @@ async function main() {
         try {
             const res = await fetchRetailerPlans(retailer);
             totalSkipped += res.skipped.length;
-            const ausgridCount = res.parsed.length;
-            console.log(`${retailer.company}: ${ausgridCount} parsed, ${res.skipped.length} skipped (of ${res.candidateCount} candidates / ${res.totalSummaries} listed)`);
+            console.log(`${retailer.company}: ${res.parsed.length} parsed, ${res.skipped.length} skipped (of ${res.candidateCount} candidates / ${res.totalSummaries} listed)`);
             allParsed.push(...res.parsed);
         } catch (err) {
             console.error(`ERROR fetching ${retailer.company}: ${err.message}`);
@@ -1147,24 +1473,55 @@ async function main() {
         throw new Error(`Aborting update: ${failures.length} retailer(s) failed (${failures.map((f) => f.company).join(', ')})`);
     }
 
-    const merged = mergeVariants(allParsed).filter((e) => !manualNames.has(e.name));
-    const aglCount = merged.filter((e) => e.company === 'AGL').length;
-    if (merged.length < 20) {
-        throw new Error(`Safety guard: expected >= 20 CDR Ausgrid plans, got ${merged.length}`);
-    }
-    if (aglCount < 5) {
-        throw new Error(`Safety guard: expected >= 5 AGL CDR Ausgrid plans, got ${aglCount}`);
+    const mergedAll = mergeVariants(allParsed);
+    let nextSource = templatesSource;
+    const summaryLines = [];
+    let totalAdded = 0;
+    let totalUpdated = 0;
+    let totalRemoved = 0;
+    let totalPlans = 0;
+
+    for (const st of MANAGED_STATES) {
+        const manualSet = manualByState[st] || new Set();
+        const rawEntries = mergedAll.filter((e) => e.state === st && !manualSet.has(e.name));
+        const entries = resolveStateCollisions(rawEntries, manualSet, st);
+
+        const minReq = STATE_MIN_PLANS[st] || 1;
+        if (entries.length < minReq) {
+            throw new Error(`Safety guard: expected >= ${minReq} CDR plans for ${st}, got ${entries.length}`);
+        }
+        if (st === 'NSW') {
+            const ausgrid = entries.filter((e) => e.networkKey === 'ausgrid');
+            const aglAus = ausgrid.filter((e) => e.company === 'AGL');
+            if (ausgrid.length < 20) throw new Error(`Safety guard: expected >= 20 Ausgrid CDR plans, got ${ausgrid.length}`);
+            if (aglAus.length < 5) throw new Error(`Safety guard: expected >= 5 AGL Ausgrid CDR plans, got ${aglAus.length}`);
+        }
+
+        const blockText = formatPlansBlock(entries);
+        nextSource = replaceStateManagedBlock(nextSource, st, blockText);
+
+        const diff = diffPlans(oldManagedByState[st] || {}, entries);
+        totalAdded += diff.added.length;
+        totalUpdated += diff.updated.length;
+        totalRemoved += diff.removed.length;
+        totalPlans += entries.length;
+
+        const extra = st === 'NSW'
+            ? ` (${entries.filter((e) => e.networkKey === 'ausgrid').length} Ausgrid, ${entries.filter((e) => e.networkKey === 'ausgrid' && e.company === 'AGL').length} AGL Ausgrid)`
+            : '';
+        summaryLines.push(`${st}: ${entries.length} plans${extra} | +${diff.added.length} ~${diff.updated.length} -${diff.removed.length}`);
+        if (diff.added.length) summaryLines.push(`  Added: ${diff.added.join(', ')}`);
+        if (diff.updated.length) summaryLines.push(`  Updated: ${diff.updated.join(', ')}`);
+        if (diff.removed.length) summaryLines.push(`  Removed: ${diff.removed.join(', ')}`);
     }
 
-    const blockText = formatPlansBlock(merged);
-    const nextSource = replaceManagedBlock(templatesSource, blockText);
-    const validation = validateAusgridPlans(nextSource, constantsSource);
+    const validation = validateManagedPlans(nextSource, constantsSource);
     if (!validation.ok) {
         throw new Error(`Validation failed:\n${validation.errors.join('\n')}`);
     }
 
-    const diff = diffPlans(oldManaged, merged);
-    const summary = formatSummary(diff, merged.length, aglCount);
+    const header = `NEM CDR plans: ${totalPlans} across ${MANAGED_STATES.join(', ')} (+${totalAdded} ~${totalUpdated} -${totalRemoved})`;
+    const summary = [header, ...summaryLines].join('\n');
     console.log(`\nSkipped unsupported variants: ${totalSkipped}`);
     console.log(summary);
 
@@ -1172,7 +1529,8 @@ async function main() {
         fs.writeFileSync(args.summaryFile, summary + '\n', 'utf8');
     }
 
-    if (!args.dryRun && (diff.added.length || diff.updated.length || diff.removed.length)) {
+    const anyChanges = totalAdded || totalUpdated || totalRemoved;
+    if (!args.dryRun && anyChanges) {
         fs.writeFileSync(TEMPLATES_PATH, nextSource, 'utf8');
         console.log(`\nWrote ${TEMPLATES_PATH}`);
     } else if (args.dryRun) {
@@ -1184,8 +1542,10 @@ async function main() {
 
 module.exports = {
     RETAILERS,
-    BEGIN_MARKER,
-    END_MARKER,
+    MANAGED_STATES,
+    NETWORK_MAP,
+    markersForState,
+    matchNetworks,
     cleanName,
     normStart,
     normEnd,
@@ -1194,8 +1554,8 @@ module.exports = {
     mergeVariants,
     formatPlanEntry,
     formatPlansBlock,
-    replaceManagedBlock,
-    validateAusgridPlans
+    replaceStateManagedBlock,
+    validateManagedPlans
 };
 
 if (require.main === module) {

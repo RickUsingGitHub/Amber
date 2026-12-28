@@ -3,8 +3,9 @@
 const fs = require('fs');
 const path = require('path');
 const {
-    BEGIN_MARKER,
-    END_MARKER,
+    MANAGED_STATES,
+    markersForState,
+    matchNetworks,
     cleanName,
     normStart,
     normEnd,
@@ -12,8 +13,8 @@ const {
     parsePlan,
     mergeVariants,
     formatPlanEntry,
-    replaceManagedBlock,
-    validateAusgridPlans
+    replaceStateManagedBlock,
+    validateManagedPlans
 } = require('../scripts/update-plans.js');
 
 let failed = 0;
@@ -27,13 +28,28 @@ function assert(cond, message) {
 }
 const near = (a, b, tol) => Math.abs(a - b) < (tol || 1e-6);
 
+// ---- matchNetworks ----
+{
+    const m = matchNetworks(['Essential Energy', 'Essential Energy Standard', 'Essential Energy Far West', 'Ausgrid', 'Ergon']);
+    assert(m.map((n) => n.key).join(',') === 'essential,ausgrid', `matchNetworks deduplicates Essential and skips Far West/Ergon (got ${m.map((n) => n.key).join(',')})`);
+    const tas = matchNetworks(['TasNetworks']);
+    assert(tas.length === 1 && tas[0].state === 'TAS' && tas[0].clock === 'nem', 'matchNetworks maps TasNetworks to TAS/nem clock');
+    const act = matchNetworks(['Evoenergy']);
+    assert(act.length === 1 && act[0].state === 'ACT' && act[0].label === 'Evoenergy', 'matchNetworks maps Evoenergy to ACT');
+}
+
 // ---- cleanName ----
-assert(cleanName('AGL Residential Standing Offer', 'AGL', 'flat') === 'AGL Standing Offer (Ausgrid, Flat)', 'cleanName AGL Standing');
-assert(cleanName('AGL Residential Solar Sharer Offer', 'AGL', 'tou') === 'AGL Solar Sharer (Ausgrid, TOU)', 'cleanName AGL Solar Sharer avoids Offer suffix');
-assert(cleanName('EnergyAustralia Seniors Offer', 'EnergyAustralia', 'flat') === 'EnergyAustralia NSW Seniors (Ausgrid, Flat)', 'cleanName EnergyAustralia Seniors -> NSW Seniors');
-assert(cleanName('Red Energy Living Energy', 'Red Energy', 'tou') === 'Red Energy Living Energy Saver (Ausgrid, TOU)', 'cleanName Red Energy Living Energy -> Living Energy Saver');
-assert(cleanName('Flipped Energy Anytime Switched On 2.5!', 'Flipped Energy', 'flat') === 'Flipped Energy Anytime (Ausgrid, Flat)', 'cleanName strips Switched On suffix');
-assert(cleanName('Origin Very Long Marketing Promotional Plan Variable Electricity', 'Origin', 'flat') === null, 'cleanName rejects names > 46 chars');
+assert(cleanName('AGL Residential Standing Offer', 'AGL', 'flat', 'Ausgrid') === 'AGL Standing Offer (Ausgrid, Flat)', 'cleanName AGL Standing');
+assert(cleanName('AGL Residential Solar Sharer Offer', 'AGL', 'tou', 'Ausgrid') === 'AGL Solar Sharer (Ausgrid, TOU)', 'cleanName AGL Solar Sharer avoids Offer suffix');
+assert(cleanName('EnergyAustralia Seniors Offer', 'EnergyAustralia', 'flat', 'Ausgrid') === 'EnergyAustralia NSW Seniors (Ausgrid, Flat)', 'cleanName EnergyAustralia Seniors -> NSW Seniors');
+assert(cleanName('EnergyAustralia Seniors Offer', 'EnergyAustralia', 'flat', 'Energex') === 'EnergyAustralia Seniors (Energex, Flat)', 'cleanName EnergyAustralia Seniors omits NSW outside NSW');
+assert(cleanName('Red Energy Living Energy', 'Red Energy', 'tou', 'Ausgrid') === 'Red Energy Living Energy Saver (Ausgrid, TOU)', 'cleanName Red Energy Living Energy -> Living Energy Saver');
+assert(cleanName('Flipped Energy Anytime Switched On 2.5!', 'Flipped Energy', 'flat', 'Ausgrid') === 'Flipped Energy Anytime (Ausgrid, Flat)', 'cleanName strips Switched On suffix');
+assert(cleanName('Freedom Switched On 2.4! Controlled Load', 'Flipped Energy', 'tou', 'Ausgrid') === 'Flipped Energy Freedom (Ausgrid, TOU)', 'cleanName strips Controlled Load before Switched On');
+assert(cleanName('Freedom Residential Single + CL 1', 'CovaU', 'flat', 'Ausgrid') === 'CovaU Freedom (Ausgrid, Flat)', 'cleanName strips + CL and Single for CovaU');
+assert(cleanName('The One Plan - NOV2026', 'OVO', 'tou', 'CitiPower') === 'OVO The One Plan (CitiPower, TOU)', 'cleanName strips VEC month-year suffix');
+assert(cleanName('aurora+ on Time of Use', 'Aurora', 'tou', 'TasNetworks') === 'Aurora Plus on Time of Use (TasNetworks, TOU)', 'cleanName normalizes aurora+ keeping Aurora prefix');
+assert(cleanName('Origin Very Long Marketing Promotional Plan Variable Electricity', 'Origin', 'flat', 'Ausgrid') === null, 'cleanName rejects rendered labels > 37 chars');
 
 // ---- normStart / normEnd ----
 assert(normStart('9:00') === '09:00' && normStart('15:30:00') === '15:30', 'normStart normalizes valid half-hours');
@@ -54,6 +70,17 @@ const ea029Fit = parseFit({
 });
 assert(ea029Fit && near(ea029Fit.feedIn, 2.5) && !ea029Fit.feedInWindows, 'parseFit prefers standard singleTariff over EA029 two-way');
 
+// Multi-entry singleTariff FiT (AGL Solar Savers / Origin Solar Partner Plus style).
+const multiSingleFit = parseFit({
+    solarFeedInTariff: [
+        { payerType: 'RETAILER', displayName: 'First 8 kWh', singleTariff: { rates: [{ volume: 8, unitPrice: '0.12' }] } },
+        { payerType: 'RETAILER', displayName: 'After 8 kWh', singleTariff: { rates: [{ unitPrice: '0.03' }] } }
+    ]
+});
+assert(multiSingleFit && near(multiSingleFit.feedIn, 3) && multiSingleFit.feedInWindows.length === 1
+    && near(multiSingleFit.feedInWindows[0].rate, 12) && multiSingleFit.feedInWindows[0].capKwh === 8
+    && near(multiSingleFit.feedInWindows[0].overRate, 3), 'parseFit combines multi-entry singleTariff FiT tiers');
+
 // 2-tier singleTariff sorted with capped tier first even if API sends uncapped first.
 const tieredFit = parseFit({
     solarFeedInTariff: [
@@ -71,24 +98,35 @@ assert(parseFit({
     ]
 }) === null, 'parseFit rejects 3+ tier single FiT');
 
-// Description export limit fallback (Origin Battery Charge style).
-const descCapFit = parseFit({
+// timeVaryingTariffs OFF_PEAK sets baseFeedIn without emitting an off-peak feedInWindow.
+const tvOffpeakFit = parseFit({
     solarFeedInTariff: [
         {
             payerType: 'RETAILER',
             timeVaryingTariffs: [
-                { rates: [{ unitPrice: '0.03' }], timeVariations: [] },
                 {
+                    type: 'PEAK',
                     description: '11c/kWh between 6pm and 9pm with a daily export limit of 10 kWh.',
                     rates: [{ unitPrice: '0.11' }],
-                    timeVariations: [{ days: ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'], startTime: '18:00', endTime: '21:00' }]
+                    timeVariations: [{ days: ['ALL'], startTime: '18:00', endTime: '21:00' }]
+                }
+            ]
+        },
+        {
+            payerType: 'RETAILER',
+            timeVaryingTariffs: [
+                {
+                    type: 'OFF_PEAK',
+                    rates: [{ unitPrice: '0.03' }],
+                    timeVariations: [{ days: ['ALL'], startTime: '21:00', endTime: '17:59' }]
                 }
             ]
         }
     ]
 });
-assert(descCapFit && near(descCapFit.feedIn, 3) && descCapFit.feedInWindows.length === 1
-    && descCapFit.feedInWindows[0].capKwh === 10 && near(descCapFit.feedInWindows[0].overRate, 3), 'parseFit parses daily export limit from description');
+assert(tvOffpeakFit && near(tvOffpeakFit.feedIn, 3) && tvOffpeakFit.feedInWindows.length === 1
+    && near(tvOffpeakFit.feedInWindows[0].rate, 11) && tvOffpeakFit.feedInWindows[0].capKwh === 10
+    && near(tvOffpeakFit.feedInWindows[0].overRate, 3), 'parseFit sets baseFeedIn from OFF_PEAK timeVaryingTariff and parses description cap');
 
 // ---- parsePlan ----
 const retailer = { slug: 'test', company: 'TestCo' };
@@ -117,12 +155,74 @@ const discPlan = parsePlan({
 assert(discPlan.ok && near(discPlan.plan.daily, 99) && near(discPlan.plan.flat, 28.22) && near(discPlan.plan.cl, 18.81) && near(discPlan.plan.feedIn, 4),
     'parsePlan applies GUARANTEED bill/use discounts, ignores CONDITIONAL, leaves FiT ex-GST');
 
-// Seasonal collapse & free cap & Origin-style shoulder.
-const seasonalTou = parsePlan({
-    displayName: 'Solar Free Plan',
+// GloBird Four4Free style: free band with 2nd tier over-cap rate sets offpeak.rate.
+const four4Free = parsePlan({
+    displayName: 'FOUR4FREE Residential',
     type: 'MARKET',
-    effectiveFrom: '2026-11-01',
+    effectiveFrom: '2026-11-30',
     geography: { distributors: ['Ausgrid'] },
+    electricityContract: {
+        tariffPeriod: [{
+            dailySupplyCharges: '1.80',
+            rateBlockUType: 'timeOfUseRates',
+            timeOfUseRates: [
+                { type: 'PEAK', rates: [{ unitPrice: '0.51' }], timeOfUse: [{ days: ['ALL'], startTime: '16:00', endTime: '22:59' }] },
+                { type: 'OFF_PEAK', rates: [{ volume: 30, unitPrice: '0.00' }, { unitPrice: '0.20' }], timeOfUse: [{ days: ['ALL'], startTime: '11:00', endTime: '14:59' }] },
+                { type: 'SHOULDER', rates: [{ unitPrice: '0.34' }], timeOfUse: [{ days: ['ALL'], startTime: '15:00', endTime: '15:59' }] }
+            ]
+        }]
+    }
+}, { slug: 'globird', company: 'GloBird' });
+assert(four4Free.ok && four4Free.plan.tou.free.capKwh === 30 && near(four4Free.plan.tou.offpeak.rate, 22)
+    && near(four4Free.plan.tou.shoulder.rate, 37.4) && near(four4Free.plan.tou.peak.rate, 56.1),
+    'parsePlan uses 2nd tier rate of free band as offpeak over-cap rate');
+
+// Overnight EV SHOULDER <= 20c promoted to superOffpeak; daytime/high SHOULDER kept as shoulder; SHOULDER === offpeak omitted.
+const evPlan = parsePlan({
+    displayName: 'The EV Plan',
+    type: 'MARKET',
+    effectiveFrom: '2026-10-01',
+    geography: { distributors: ['Ausgrid'] },
+    electricityContract: {
+        tariffPeriod: [{
+            dailySupplyCharges: '1.60',
+            rateBlockUType: 'timeOfUseRates',
+            timeOfUseRates: [
+                { type: 'PEAK', rates: [{ unitPrice: '0.5472' }], timeOfUse: [{ days: ['ALL'], startTime: '15:00', endTime: '20:59' }] },
+                { type: 'OFF_PEAK', rates: [{ unitPrice: '0.2185' }], timeOfUse: [{ days: ['ALL'], startTime: '06:00', endTime: '14:59' }] },
+                { type: 'SHOULDER', rates: [{ unitPrice: '0.0409091' }], timeOfUse: [{ days: ['ALL'], startTime: '00:00', endTime: '05:59' }] }
+            ]
+        }]
+    }
+}, { slug: 'ovo-energy', company: 'OVO' });
+assert(evPlan.ok && evPlan.plan.tou.superOffpeak && near(evPlan.plan.tou.superOffpeak.rate, 4.5) && !evPlan.plan.tou.shoulder,
+    'parsePlan promotes overnight SHOULDER <= 20c to superOffpeak');
+
+const sameShoulder = parsePlan({
+    displayName: 'Power House',
+    type: 'MARKET',
+    effectiveFrom: '2026-10-01',
+    geography: { distributors: ['Ausgrid'] },
+    electricityContract: {
+        tariffPeriod: [{
+            dailySupplyCharges: '1.00',
+            rateBlockUType: 'timeOfUseRates',
+            timeOfUseRates: [
+                { type: 'PEAK', rates: [{ unitPrice: '0.50' }], timeOfUse: [{ days: ['ALL'], startTime: '15:00', endTime: '21:00' }] },
+                { type: 'SHOULDER', rates: [{ unitPrice: '0.25' }], timeOfUse: [{ days: ['ALL'], startTime: '07:00', endTime: '15:00' }] },
+                { type: 'OFF_PEAK', rates: [{ unitPrice: '0.25' }] }
+            ]
+        }]
+    }
+}, retailer);
+assert(sameShoulder.ok && !sameShoulder.plan.tou.shoulder, 'parsePlan omits redundant shoulder equal to offpeak');
+
+// Endeavour seasonal peak (<= 5% spread) collapses cleanly.
+const endSeasonal = parsePlan({
+    displayName: 'Smart Saver',
+    type: 'MARKET',
+    effectiveFrom: '2026-10-01',
+    geography: { distributors: ['Endeavour'] },
     electricityContract: {
         tariffPeriod: [
             {
@@ -130,9 +230,8 @@ const seasonalTou = parsePlan({
                 dailySupplyCharges: '1.50',
                 rateBlockUType: 'timeOfUseRates',
                 timeOfUseRates: [
-                    { type: 'FREE', rates: [{ unitPrice: '0', volume: 24 }], timeVariations: [{ days: ['ALL'], startTime: '11:00', endTime: '14:00' }] },
-                    { type: 'PEAK', rates: [{ unitPrice: '0.50' }], timeVariations: [{ days: ['ALL'], startTime: '15:00', endTime: '21:00' }] },
-                    { type: 'OFF_PEAK', rates: [{ unitPrice: '0.25' }], timeVariations: [] }
+                    { type: 'PEAK', rates: [{ unitPrice: '0.381' }], timeOfUse: [{ days: ['WEEKDAYS'], startTime: '16:00', endTime: '19:59' }] },
+                    { type: 'OFF_PEAK', rates: [{ unitPrice: '0.292' }] }
                 ]
             },
             {
@@ -140,17 +239,38 @@ const seasonalTou = parsePlan({
                 dailySupplyCharges: '1.50',
                 rateBlockUType: 'timeOfUseRates',
                 timeOfUseRates: [
-                    { type: 'FREE', rates: [{ unitPrice: '0', volume: 24 }], timeVariations: [{ days: ['ALL'], startTime: '11:00', endTime: '14:00' }] },
-                    { type: 'OFF_PEAK', rates: [{ unitPrice: '0.25' }], timeVariations: [] }
+                    { type: 'PEAK', rates: [{ unitPrice: '0.3856' }], timeOfUse: [{ days: ['WEEKDAYS'], startTime: '16:00', endTime: '19:59' }] },
+                    { type: 'OFF_PEAK', rates: [{ unitPrice: '0.292' }] }
                 ]
             }
         ]
     }
-}, retailer);
-assert(seasonalTou.ok && seasonalTou.plan.tou.free.capKwh === 24
-    && !seasonalTou.plan.tou.free.windows[0].months
-    && JSON.stringify(seasonalTou.plan.tou.peak.windows[0].months) === '[1,2,3,11,12]',
-    'parsePlan collapses 12-month free window months and keeps seasonal peak months');
+}, { slug: 'agl', company: 'AGL', allPlans: true });
+assert(endSeasonal.ok && near(endSeasonal.plan.tou.peak.rate, 41.91) && !endSeasonal.plan.tou.peak.windows[0].months,
+    'parsePlan collapses Endeavour seasonal peak within 5% spread');
+
+// VEC all-SHOULDER 3-band TOU reclassification.
+const vecTou = parsePlan({
+    displayName: 'The One Plan - NOV2026',
+    type: 'MARKET',
+    effectiveFrom: '2026-10-29',
+    geography: { distributors: ['Citipower'] },
+    electricityContract: {
+        tariffPeriod: [{
+            dailySupplyCharges: '0.8589',
+            rateBlockUType: 'timeOfUseRates',
+            timeOfUseRates: [
+                { type: 'SHOULDER', rates: [{ unitPrice: '0.2716' }], timeOfUse: [{ days: ['ALL'], startTime: '16:00', endTime: '21:00' }] },
+                { type: 'SHOULDER', rates: [{ unitPrice: '0.1501' }], timeOfUse: [{ days: ['ALL'], startTime: '21:00', endTime: '00:00' }, { days: ['ALL'], startTime: '00:00', endTime: '11:00' }] },
+                { type: 'SHOULDER', rates: [{ unitPrice: '0.09' }], timeOfUse: [{ days: ['ALL'], startTime: '11:00', endTime: '16:00' }] }
+            ]
+        }]
+    }
+}, { slug: 'ovo-energy', company: 'OVO' });
+assert(vecTou.ok && vecTou.name === 'OVO The One Plan (CitiPower, TOU)'
+    && near(vecTou.plan.tou.peak.rate, 29.88) && near(vecTou.plan.tou.offpeak.rate, 16.51)
+    && vecTou.plan.tou.shoulder && near(vecTou.plan.tou.shoulder.rate, 9.9),
+    'parsePlan reclassifies VEC all-SHOULDER 3-band TOU into peak/offpeak/shoulder');
 
 // Rejections.
 assert(!parsePlan({
@@ -177,8 +297,8 @@ assert(!parsePlan({
             dailySupplyCharges: '1.00',
             rateBlockUType: 'timeOfUseRates',
             timeOfUseRates: [
-                { type: 'OFF_PEAK', rates: [{ unitPrice: '0.08', volume: 10 }], timeVariations: [{ days: ['ALL'], startTime: '00:00', endTime: '06:00' }] },
-                { type: 'OFF_PEAK', rates: [{ unitPrice: '0.25' }], timeVariations: [] }
+                { type: 'OFF_PEAK', rates: [{ unitPrice: '0.08', volume: 10 }], timeOfUse: [{ days: ['ALL'], startTime: '00:00', endTime: '06:00' }] },
+                { type: 'OFF_PEAK', rates: [{ unitPrice: '0.25' }] }
             ]
         }]
     }
@@ -192,50 +312,59 @@ assert(!parsePlan({
             dailySupplyCharges: '1.00',
             rateBlockUType: 'timeOfUseRates',
             timeOfUseRates: [
-                { type: 'PEAK', rates: [{ unitPrice: '0.30' }], timeVariations: [{ days: ['ALL'], startTime: '15:00', endTime: '21:00' }] },
-                { type: 'OFF_PEAK', rates: [{ unitPrice: '0.30' }], timeVariations: [] }
+                { type: 'PEAK', rates: [{ unitPrice: '0.30' }], timeOfUse: [{ days: ['ALL'], startTime: '15:00', endTime: '21:00' }] },
+                { type: 'OFF_PEAK', rates: [{ unitPrice: '0.30' }] }
             ]
         }]
     }
 }, retailer).ok, 'parsePlan rejects fake-TOU single rate');
 
-// ---- mergeVariants: CL1 selection & dedup ----
+// ---- mergeVariants: CL1 selection, promo/wildlife dedup ----
 const merged = mergeVariants([
     {
-        ok: true, company: 'AGL', name: 'AGL Smart Saver (Ausgrid, Flat)', hasCl: true, clRates: [20.93],
+        ok: true, state: 'NSW', networkKey: 'ausgrid', company: 'AGL', name: 'AGL Smart Saver (Ausgrid, Flat)', hasCl: true, clRates: [20.93],
         plan: { rateType: 'flat', daily: 155, flat: 29.82, feedIn: 3, cl: 20.93, demand: { e: false }, asAt: '2026-12-09' }
     },
     {
-        ok: true, company: 'AGL', name: 'AGL Smart Saver (Ausgrid, Flat)', hasCl: true, clRates: [17.37],
+        ok: true, state: 'NSW', networkKey: 'ausgrid', company: 'AGL', name: 'AGL Smart Saver (Ausgrid, Flat)', hasCl: true, clRates: [17.37],
         plan: { rateType: 'flat', daily: 152, flat: 29.82, feedIn: 3, cl: 17.37, demand: { e: false }, asAt: '2026-12-09' }
     },
     {
-        ok: true, company: 'AGL', name: 'AGL Smart Saver (Ausgrid, Flat)', hasCl: false, clRates: [],
+        ok: true, state: 'NSW', networkKey: 'ausgrid', company: 'AGL', name: 'AGL Smart Saver (Ausgrid, Flat)', hasCl: false, clRates: [],
         plan: { rateType: 'flat', daily: 149.57, flat: 29.82, feedIn: 3, cl: 0, demand: { e: false }, asAt: '2026-12-09' }
     },
     {
-        ok: true, company: 'AGL', name: 'AGL Smart Saver Promo (Ausgrid, Flat)', hasCl: false, clRates: [17.37],
-        plan: { rateType: 'flat', daily: 149.57, flat: 29.82, feedIn: 3, cl: 17.37, demand: { e: false }, asAt: '2026-11-01' }
+        ok: true, state: 'NSW', networkKey: 'ausgrid', company: 'Red Energy', name: 'Red Energy Wildlife (Ausgrid, Flat)', hasCl: false, clRates: [17.33],
+        plan: { rateType: 'flat', daily: 134.75, flat: 28.12, feedIn: 2.5, cl: 17.33, demand: { e: false }, asAt: '2026-12-15' }
+    },
+    {
+        ok: true, state: 'NSW', networkKey: 'ausgrid', company: 'Red Energy', name: 'Red Energy Living Energy Saver (Ausgrid, Flat)', hasCl: false, clRates: [17.33],
+        plan: { rateType: 'flat', daily: 134.75, flat: 28.12, feedIn: 2.5, cl: 17.33, demand: { e: false }, asAt: '2026-10-14' }
     }
 ]);
-assert(merged.length === 1 && near(merged[0].plan.daily, 149.57) && near(merged[0].plan.cl, 17.37)
-    && merged[0].name === 'AGL Smart Saver (Ausgrid, Flat)',
-    'mergeVariants picks non-CL daily, minimum positive CL1 rate, and deduplicates rate-identical shorter name');
+const aglMerged = merged.filter((m) => m.company === 'AGL');
+const redMerged = merged.filter((m) => m.company === 'Red Energy');
+assert(aglMerged.length === 1 && near(aglMerged[0].plan.daily, 149.57) && near(aglMerged[0].plan.cl, 17.37),
+    'mergeVariants picks non-CL daily and minimum positive CL1 rate');
+assert(redMerged.length === 1 && redMerged[0].name === 'Red Energy Living Energy Saver (Ausgrid, Flat)',
+    'mergeVariants keeps Living Energy Saver over Wildlife when rates match');
 
-// ---- replaceManagedBlock & formatPlanEntry ----
-const sample = `{\n            'Manual (Ausgrid, Flat)': { rateType: 'flat' },\n            ${BEGIN_MARKER}\n            'Old (Ausgrid, Flat)': { rateType: 'flat' }\n            ${END_MARKER}\n}`;
+// ---- replaceStateManagedBlock & formatPlanEntry ----
+const { begin, end } = markersForState('NSW');
+const sample = `{\n            'Manual (Ausgrid, Flat)': { rateType: 'flat' },\n            ${begin}\n            'Old (Ausgrid, Flat)': { rateType: 'flat' }\n            ${end}\n}`;
 const formatted = formatPlanEntry('TestCo Plan (Ausgrid, Flat)', {
     rateType: 'flat', daily: 100, flat: 30, feedIn: 2, cl: 15, demand: { e: false }, asAt: '2026-12-01'
 });
-const replaced = replaceManagedBlock(sample, formatted);
+const replaced = replaceStateManagedBlock(sample, 'NSW', formatted);
 assert(replaced.includes("'Manual (Ausgrid, Flat)'") && !replaced.includes("'Old (Ausgrid, Flat)'") && replaced.includes("'TestCo Plan (Ausgrid, Flat)'"),
-    'replaceManagedBlock preserves manual plans and replaces only managed section');
+    'replaceStateManagedBlock preserves manual plans and replaces only managed section');
 
-// ---- Validate live js/templates.js ----
+// ---- Validate live js/templates.js across all managed states ----
 const templatesSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'templates.js'), 'utf8');
 const constantsSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'constants.js'), 'utf8');
-const val = validateAusgridPlans(templatesSrc, constantsSrc);
-assert(val.ok, `validateAusgridPlans passes on js/templates.js (${val.count} Ausgrid plans${val.errors.length ? ': ' + val.errors.join('; ') : ''})`);
+const val = validateManagedPlans(templatesSrc, constantsSrc);
+assert(val.ok && MANAGED_STATES.every((s) => val.counts[s] > 0),
+    `validateManagedPlans passes across all 6 states (${JSON.stringify(val.counts)}${val.errors.length ? ': ' + val.errors.join('; ') : ''})`);
 
 if (failed) {
     console.error(`\n${failed} assertion(s) failed`);

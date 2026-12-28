@@ -181,16 +181,46 @@ assert(broken.length === 2, 'TOU breakdown has peak and off-peak rows');
 const peakRow = broken.find((r) => r.period === 'peak');
 assert(peakRow && peakRow.kwh === 2 && Math.abs(peakRow.otherCost - (2 * 60.20) / 100) < 1e-9, 'peak kWh and Red-style TOU cost');
 assert(peakRow.rate === 60.2, 'peak row carries the TOU rate');
-const redEnd = Amber.supplierTemplates.NSW['Red Energy Living Energy Saver (Endeavour, Flat)'];
-assert(redEnd && redEnd.daily === 154.80 && redEnd.flat === 29.55, 'Red Living Energy Saver Endeavour Flat current inc-GST rates');
 const essential = Amber.supplierTemplates.NSW['2026-27 DMO (Essential Energy, Flat)'];
 assert(essential && essential.daily === 272 && essential.flat === 35.01, 'DMO Essential 2026-27 tariff cap');
 const aglEv = Amber.supplierTemplates.NSW['AGL Night Saver EV (Ausgrid, TOU)'];
 assert(aglEv && aglEv.tou.superOffpeak.rate === 8 && aglEv.tou.peak.rate === 58.97, 'AGL Night Saver EV Ausgrid TOU rates');
 const aglBatt = Amber.supplierTemplates.NSW['AGL Battery Rewards Plan (Ausgrid, TOU)'];
 assert(aglBatt && aglBatt.feedInWindows[0].rate === 28 && aglBatt.daily === 167.44, 'AGL Battery Rewards Plan Ausgrid TOU evening FiT');
-// Ausgrid catalog invariants (CDR-managed plans refresh monthly, so avoid pinning market offer prices).
+// Multi-state NEM catalog invariants (CDR-managed plans refresh monthly, so avoid pinning market offer prices).
 {
+    const managedStates = ['ACT', 'NSW', 'QLD', 'SA', 'TAS', 'VIC'];
+    managedStates.forEach((st) => {
+        const obj = Amber.supplierTemplates[st];
+        const names = Object.keys(obj || {});
+        assert(names.length >= 3, `${st} catalog has >= 3 plans (got ${names.length})`);
+        const badPlans = [];
+        names.forEach((n) => {
+            const p = obj[n];
+            if (!p || !(p.daily >= 0) || !(p.feedIn >= 0) || !(p.cl >= 0) || !p.demand || !/^\d{4}-\d{2}-\d{2}$/.test(p.asAt || '')) badPlans.push(n);
+            if (p.rateType === 'flat' && !(p.flat > 0)) badPlans.push(n + ':flat');
+            if (p.rateType === 'tou' && (!p.tou || !p.tou.offpeak || !(p.tou.offpeak.rate > 0))) badPlans.push(n + ':tou');
+        });
+        assert(badPlans.length === 0, `all ${st} plans have valid rates, demand, and asAt (${badPlans.join(', ')})`);
+    });
+
+    Object.keys(Amber.NETWORKS).forEach((netKey) => {
+        const net = Amber.NETWORKS[netKey];
+        const obj = Amber.supplierTemplates[net.state] || {};
+        const netPlans = Object.keys(obj).filter((n) => Amber.planMatchesNetwork(n, obj[n], net.name));
+        assert(netPlans.length >= 2, `${net.state}/${net.name} has >= 2 plans (got ${netPlans.length})`);
+        const labels = netPlans.map((n) => Amber.planListLabel(n, net.name));
+        const collisions = [];
+        for (let i = 0; i < labels.length; i++) {
+            for (let j = i + 1; j < labels.length; j++) {
+                if (labels[i] === labels[j] || labels[i].includes(labels[j]) || labels[j].includes(labels[i])) {
+                    collisions.push(`"${labels[i]}" vs "${labels[j]}"`);
+                }
+            }
+        }
+        assert(collisions.length === 0, `no ${net.state}/${net.name} planListLabel substring collisions (${collisions.join(', ')})`);
+    });
+
     const nsw = Amber.supplierTemplates.NSW;
     const ausgridNames = Object.keys(nsw).filter((n) => /ausgrid/i.test(n));
     assert(ausgridNames.length >= 20, `NSW Ausgrid catalog has >= 20 plans (got ${ausgridNames.length})`);
@@ -203,24 +233,7 @@ assert(aglBatt && aglBatt.feedInWindows[0].rate === 28 && aglBatt.daily === 167.
     assert(aglAusgrid.includes('AGL Battery Rewards Plan (Ausgrid, TOU)'), 'AGL Ausgrid includes manual Battery Rewards Plan');
     const tooLong = ausgridNames.filter((n) => n.length > 46);
     assert(tooLong.length === 0, `all Ausgrid plan names <= 46 chars (${tooLong.join(', ')})`);
-    const labels = ausgridNames.map((n) => ({ name: n, label: Amber.planListLabel(n, 'Ausgrid') }));
-    const collisions = [];
-    for (let i = 0; i < labels.length; i++) {
-        for (let j = i + 1; j < labels.length; j++) {
-            const a = labels[i].label;
-            const b = labels[j].label;
-            if (a === b || a.includes(b) || b.includes(a)) collisions.push(`"${a}" vs "${b}"`);
-        }
-    }
-    assert(collisions.length === 0, `no Ausgrid planListLabel substring collisions (${collisions.join(', ')})`);
-    const badPlans = [];
-    ausgridNames.forEach((n) => {
-        const p = nsw[n];
-        if (!p || !(p.daily >= 0) || !(p.feedIn >= 0) || !(p.cl >= 0) || !p.demand || !/^\d{4}-\d{2}-\d{2}$/.test(p.asAt || '')) badPlans.push(n);
-        if (p.rateType === 'flat' && !(p.flat > 0)) badPlans.push(n + ':flat');
-        if (p.rateType === 'tou' && (!p.tou || !p.tou.offpeak || !(p.tou.offpeak.rate > 0))) badPlans.push(n + ':tou');
-    });
-    assert(badPlans.length === 0, `all Ausgrid plans have valid rates, demand, and asAt (${badPlans.join(', ')})`);
+    assert(Object.values(Amber.supplierTemplates.QLD).some((p) => p.rateType === 'tou'), 'QLD catalog includes a TOU plan');
 }
 assert(Amber.planCompany('AGL Smart Saver (Ausgrid, Flat)') === 'AGL'
     && Amber.planCompany('Engie Everyday Elec (Ausgrid, Flat)') === 'Engie'
@@ -249,8 +262,6 @@ const nightShift = {
 };
 assert(Amber.otherRateForItem({ nemTime: '2026-12-09T01:00:00+10:00', processedTime: true }, 'general', nightShift, 'NSW') === 8
     && Amber.otherRateForItem({ nemTime: '2026-12-09T13:00:00+10:00', processedTime: true }, 'general', nightShift, 'NSW') === 33.11, '12am–6am local AEDT superOffpeak vs daytime');
-const ovo = Amber.supplierTemplates.VIC['OVO The One Plan (CitiPower, Flat)'];
-assert(ovo && ovo.daily === 92.06 && ovo.flat === 19.72, 'OVO The One Plan CitiPower Flat current rates');
 
 const flatCl = { rateType: 'flat', flat: 36, cl: 18, feedIn: 5 };
 assert(Amber.otherRateForItem({ nemTime: '2026-01-07T12:00:00+10:00', processedTime: true }, 'controlledLoad', flatCl, 'NSW') === 18, 'flat plan uses dedicated CL rate');
@@ -343,10 +354,17 @@ assert(Amber.timeInWindow({ timeValue: 2330 }, '16:00', '23:59') === true && Amb
     const saTou = Amber.supplierTemplates.SA['2026-27 DMO (SA Power Networks, TOU)'];
     assert(Amber.otherRateForItem({ nemTime: '2026-07-07T23:45:00+10:00', processedTime: true }, 'general', saTou, 'SA') === saTou.tou.peak.rate,
         'SA TOU peak covers 23:15 ACST (up to midnight)');
-    const ovoQld = Amber.supplierTemplates.QLD['OVO The One Plan (Energex, TOU)'];
-    assert(Amber.otherRateForItem({ nemTime: '2026-07-07T23:30:00+10:00', processedTime: true }, 'general', ovoQld, 'QLD') === ovoQld.tou.shoulder.rate
-        && Amber.otherRateForItem({ nemTime: '2026-07-07T02:00:00+10:00', processedTime: true }, 'general', ovoQld, 'QLD') === ovoQld.tou.shoulder.rate,
-        'OVO QLD TOU shoulder wraps cleanly across midnight (21:00–11:00)');
+    const qldWrap = {
+        rateType: 'tou', clock: 'local',
+        tou: {
+            peak: { rate: 46.34, windows: [{ start: '16:00', end: '21:00', days: [1, 2, 3, 4, 5, 6, 0] }] },
+            shoulder: { rate: 24.53, windows: [{ start: '21:00', end: '11:00', days: [1, 2, 3, 4, 5, 6, 0] }] },
+            offpeak: { rate: 6.76 }
+        }
+    };
+    assert(Amber.otherRateForItem({ nemTime: '2026-07-07T23:30:00+10:00', processedTime: true }, 'general', qldWrap, 'QLD') === qldWrap.tou.shoulder.rate
+        && Amber.otherRateForItem({ nemTime: '2026-07-07T02:00:00+10:00', processedTime: true }, 'general', qldWrap, 'QLD') === qldWrap.tou.shoulder.rate,
+        'QLD TOU shoulder wraps cleanly across midnight (21:00–11:00)');
 }
 {
     const cdr = Amber.parseCdrPlan({
