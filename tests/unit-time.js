@@ -79,7 +79,7 @@ const clockA = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 const clockB = Amber.clockPartsForItem(clockItem, vicLocal, 'VIC');
 assert(clockA === clockB, 'clock parts are cached on the usage item');
 assert(clockA.hours === 17, 'cached Melbourne DST hour is 17');
-assert(Amber.APP_VERSION === '1.81', 'app version is 1.81');
+assert(Amber.APP_VERSION === '1.82', 'app version is 1.82');
 {
     // The yearly price update (each 1 July: templates.js, networks.js, Amber's charges in constants.js,
     // see REVIEW.md "Yearly maintenance") is due. This fails once the prices are 13 months old.
@@ -193,6 +193,32 @@ const aglSmart = Amber.supplierTemplates.NSW['AGL Smart Saver (Ausgrid, Flat)'];
 assert(aglSmart && aglSmart.daily === 149.57 && aglSmart.flat === 29.82 && Amber.planCompany('AGL Smart Saver (Ausgrid, Flat)') === 'AGL', 'AGL Smart Saver Ausgrid Flat current inc-GST rates');
 const aglFree = Amber.supplierTemplates.NSW['AGL Three for Free (Ausgrid, TOU)'];
 assert(aglFree && aglFree.tou.free.capKwh === 24 && aglFree.feedInWindows[0].rate === 15, 'AGL Three for Free Ausgrid TOU free window and evening FiT');
+const aglEv = Amber.supplierTemplates.NSW['AGL Night Saver EV (Ausgrid, TOU)'];
+assert(aglEv && aglEv.tou.superOffpeak.rate === 8 && aglEv.tou.peak.rate === 58.97, 'AGL Night Saver EV Ausgrid TOU rates');
+const aglBatt = Amber.supplierTemplates.NSW['AGL Battery Rewards Plan (Ausgrid, TOU)'];
+assert(aglBatt && aglBatt.feedInWindows[0].rate === 28 && aglBatt.daily === 167.44, 'AGL Battery Rewards Plan Ausgrid TOU evening FiT');
+const aglNetflix = Amber.supplierTemplates.NSW['AGL Netflix Plan (Ausgrid, Flat)'];
+assert(aglNetflix && aglNetflix.daily === 154.1, 'AGL Netflix Plan Ausgrid Flat rates');
+const aglSeniors = Amber.supplierTemplates.NSW['AGL Seniors (Ausgrid, Flat)'];
+assert(aglSeniors && aglSeniors.daily === 142.91, 'AGL Seniors Ausgrid Flat rates');
+const aglStanding = Amber.supplierTemplates.NSW['AGL Standing Offer (Ausgrid, Flat)'];
+assert(aglStanding && aglStanding.feedIn === 0, 'AGL Standing Offer Ausgrid Flat 0c FiT');
+const aglSso = Amber.supplierTemplates.NSW['AGL Solar Sharer (Ausgrid, TOU)'];
+assert(aglSso && aglSso.tou.free.capKwh === 24 && aglSso.feedIn === 0, 'AGL Solar Sharer Ausgrid TOU free window');
+const eaFlexi = Amber.supplierTemplates.NSW['EnergyAustralia Flexi Plan (Ausgrid, Flat)'];
+assert(eaFlexi && eaFlexi.daily === 136.31 && eaFlexi.flat === 27.17, 'EnergyAustralia Flexi Plan Ausgrid Flat Dec 2026 net rates');
+assert(Amber.planCompany('Engie Everyday Elec (Ausgrid, Flat)') === 'Engie'
+    && Amber.planCompany('Sumo Summer Saver (Ausgrid, Flat)') === 'Sumo'
+    && Amber.planCompany('Flipped Energy Anytime (Ausgrid, Flat)') === 'Flipped Energy'
+    && Amber.planCompany('GEE Energy Flat (Ausgrid, Flat)') === 'GEE Energy'
+    && Amber.planCompany('Powershop Solar Sharer (Ausgrid, TOU)') === 'Powershop'
+    && Amber.planCompany('Kogan Solar Sharer (Ausgrid, TOU)') === 'Kogan', 'new Ausgrid retailers grouped by company');
+const originWeekend = Amber.supplierTemplates.NSW['Origin Weekend Shift (Ausgrid, TOU)'];
+assert(Amber.otherRateForItem({ nemTime: '2026-12-09T12:00:00+10:00', processedTime: true }, 'general', originWeekend, 'NSW') === 33.22
+    && Amber.otherRateForItem({ nemTime: '2026-12-12T12:00:00+10:00', processedTime: true }, 'general', originWeekend, 'NSW') === 16.61, 'Origin Weekend Shift weekday vs weekend rates');
+const originNight = Amber.supplierTemplates.NSW['Origin Night Shift (Ausgrid, TOU)'];
+assert(Amber.otherRateForItem({ nemTime: '2026-12-09T01:00:00+10:00', processedTime: true }, 'general', originNight, 'NSW') === 8
+    && Amber.otherRateForItem({ nemTime: '2026-12-09T13:00:00+10:00', processedTime: true }, 'general', originNight, 'NSW') === 33.11, 'Origin Night Shift 12am–6am local AEDT vs daytime');
 const ovo = Amber.supplierTemplates.VIC['OVO The One Plan (CitiPower, Flat)'];
 assert(ovo && ovo.daily === 92.06 && ovo.flat === 19.72, 'OVO The One Plan CitiPower Flat current rates');
 

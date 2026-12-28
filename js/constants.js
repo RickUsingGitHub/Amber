@@ -20,7 +20,7 @@
     // Compare "This month" when the page opens with a saved API key (a test can preset
     // window.Amber.AUTO_COMPARE = false to start idle).
     Amber.AUTO_COMPARE = Amber.AUTO_COMPARE !== false;
-    Amber.APP_VERSION = '1.81';
+    Amber.APP_VERSION = '1.82';
     Amber.TEMPLATES_AS_AT = '2026-07-01';
     // All editable rates (plans, custom, Amber fixed charges) are GST-inclusive,
     // matching Energy Made Easy, DMO/VDO, retailer fact sheets and Amber perKwh.
@@ -94,9 +94,9 @@
 
     // Retailers whose names start plan names (longest first where one name starts another).
     const RETAILERS = ['1st Energy', 'ActewAGL', 'AGL', 'Alinta Energy', 'Amber', 'Aurora', 'CovaU', 'Diamond Energy', 'Dodo',
-        'Energy Locals', 'EnergyAustralia', 'Engie', 'Ergon', 'Flow Power', 'GloBird', 'Jacana Energy', 'Kogan', 'Localvolts',
-        'Lumo', 'Momentum', 'Nectr', 'Origin', 'OVO', 'Powerclub', 'Powershop', 'ReAmped', 'Red Energy', 'Simply Energy',
-        'Sumo', 'Synergy', 'Tango'].sort((a, b) => b.length - a.length);
+        'Energy Locals', 'EnergyAustralia', 'Engie', 'Ergon', 'Flipped Energy', 'Flow Power', 'GEE Energy', 'GloBird',
+        'Jacana Energy', 'Kogan', 'Localvolts', 'Lumo', 'Momentum', 'Nectr', 'Origin', 'OVO', 'Powerclub', 'Powershop',
+        'ReAmped', 'Red Energy', 'Simply Energy', 'Sumo', 'Synergy', 'Tango'].sort((a, b) => b.length - a.length);
 
     /** The company a plan is from, for ruling companies in or out. custom: the plan was typed in. */
     Amber.planCompany = function (planName, custom) {
